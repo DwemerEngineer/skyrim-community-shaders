@@ -28,6 +28,7 @@ DirectContext CreateDirectLightingContext(float3 worldNormal, float3 vertexNorma
 	context.softShadow = softShadow;
 #if defined(TRUE_PBR)
 	context.backTransmissionVisibility = 1.0f;
+	context.iceSunScatteringScale = 1.0f;
 	context.coatWorldNormal = normalize(coatWorldNormal);
 	context.coatViewDir = normalize(coatViewDir);
 	context.coatLightDir = normalize(coatLightDir);

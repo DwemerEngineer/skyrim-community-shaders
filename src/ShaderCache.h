@@ -80,8 +80,7 @@ namespace ShaderConstants
 		const int32_t LandscapeTexture6GlintParameters = 49;
 
 		const int32_t MaterialObjectRGBScale = 50;  // RGB multipliers for material objects
-		const int32_t IceParams1 = 51;
-		const int32_t IceParams2 = 52;
+		const int32_t IceParams = 51;
 
 		const int32_t ShadowSampleParam = -1;
 		const int32_t EndSplitDistances = -1;
@@ -702,7 +701,7 @@ namespace SIE
 			Deferred = 1 << 4,
 			LandscapeSeams = 1 << 5,
 			// Community Shaders end
-			Specular = 1 << 9,
+			Specular = 1 << 9,  // Reused for ice with PBR
 			SoftLighting = 1 << 10,
 			RimLighting = 1 << 11,
 			BackLighting = 1 << 12,

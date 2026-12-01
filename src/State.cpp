@@ -1236,7 +1236,8 @@ void State::ModifyShaderLookup(const RE::BSShader& a_shader, uint& a_vertexDescr
 						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::LODLandNoise &&
 						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::LODObjects &&
 						technique != (uint32_t)SIE::ShaderCache::LightingShaderTechniques::LODObjectHD)
-						a_pixelDescriptor &= ~((uint32_t)SIE::ShaderCache::LightingShaderFlags::Specular |
+						// PBR reuses Specular for ice
+						a_pixelDescriptor &= ~(((a_pixelDescriptor & (uint32_t)SIE::ShaderCache::LightingShaderFlags::TruePbr) ? 0u : (uint32_t)SIE::ShaderCache::LightingShaderFlags::Specular) |
 											   (uint32_t)SIE::ShaderCache::LightingShaderFlags::SoftLighting |
 											   (uint32_t)SIE::ShaderCache::LightingShaderFlags::RimLighting |
 											   (uint32_t)SIE::ShaderCache::LightingShaderFlags::BackLighting);

@@ -151,6 +151,16 @@ namespace SIE
 				if ((descriptor & static_cast<uint32_t>(ShaderCache::LightingShaderFlags::AnisoLighting)) != 0) {
 					defines[lastIndex++] = { "GLINT", nullptr };
 				}
+				if ((descriptor & static_cast<uint32_t>(ShaderCache::LightingShaderFlags::Specular)) != 0) {
+					// Vanilla maps the flag to SPECULAR; PBR always lights specular and reads it as ice
+					const auto active = defines.first(lastIndex);
+					const auto specular = std::ranges::find_if(active, [](const D3D_SHADER_MACRO& macro) { return std::string_view(macro.Name) == "SPECULAR"; });
+					if (specular != active.end()) {
+						std::shift_left(specular, active.end(), 1);
+						lastIndex--;
+					}
+					defines[lastIndex++] = { "TRUE_PBR_ICE", nullptr };
+				}
 			}
 			if ((descriptor & static_cast<uint32_t>(ShaderCache::LightingShaderFlags::LandscapeSeams)) != 0) {
 				defines[lastIndex++] = { "LANDSCAPE_SEAMS", nullptr };
@@ -890,8 +900,7 @@ namespace SIE
 				{ "LandscapeTexture5GlintParameters", lightingPSConstants.LandscapeTexture5GlintParameters },
 				{ "LandscapeTexture6GlintParameters", lightingPSConstants.LandscapeTexture6GlintParameters },
 				{ "MaterialObjectRGBScale", lightingPSConstants.MaterialObjectRGBScale },
-				{ "IceParams1", lightingPSConstants.IceParams1 },
-				{ "IceParams2", lightingPSConstants.IceParams2 },
+				{ "IceParams", lightingPSConstants.IceParams },
 			};
 
 			auto& bloodSplatterVS = result[static_cast<size_t>(RE::BSShader::Type::BloodSplatter)]

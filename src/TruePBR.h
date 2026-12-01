@@ -60,6 +60,8 @@ public:
 	virtual void SetupResources() override;
 	/** @brief Per-frame prepass that initializes the glint noise texture and binds it to the pipeline. */
 	virtual void Prepass() override;
+	/** @brief Per-frame reset of the ice draw timer budget. */
+	virtual void Reset() override;
 	/** @brief Installs all Detours hooks for PBR material, shader, and decal interception. */
 	virtual void PostPostLoad() override;
 	/** @brief Looks up the default PBR land texture set by editor ID after data files are loaded. */
@@ -151,6 +153,19 @@ public:
 	 * @param a_context The D3D11 device context to bind resources on.
 	 */
 	void SetShaderResources(ID3D11DeviceContext* a_context);
+	/** @brief Selects baked ice thickness for a lighting draw, falling back cleanly if upload fails. */
+	void SetIceThicknessMaterial(BSLightingShaderMaterialPBR* material);
+	winrt::com_ptr<ID3D11ShaderResourceView> currentIceThickness;
+	winrt::com_ptr<ID3D11ShaderResourceView> currentIceJoinDepth;
+	bool iceThicknessResourceDirty = false;
+	/** @brief Starts the "TruePBR::Ice" profiler pass for one ice draw, timing at most kMaxIceDrawTimers draws per frame. */
+	void BeginIceDrawTimer();
+	/** @brief Ends the profiler pass started by BeginIceDrawTimer, if any. */
+	void EndIceDrawTimer();
+	// Leaves most of the profiler's shared per-frame timer budget to other passes
+	static constexpr uint32_t kMaxIceDrawTimers = 32;
+	uint32_t iceDrawTimers = 0;
+	bool iceDrawTimerOpen = false;
 	/**
 	 * @brief Pre-compiles all PBR-specific lighting shader permutations.
 	 * @param shader The BSShader whose PBR permutations to generate.
@@ -164,7 +179,11 @@ public:
 	/** @brief Creates and populates the 32x32 ice energy compensation LUT via a compute shader dispatch. */
 	void SetupIceEnergyLUT();
 	eastl::unique_ptr<Texture2D> iceEnergyLUT = nullptr;
-	bool iceEnergyLUTAttempted = false;
+
+	/** @brief Creates and populates the 65x65x65 lattice of the ice cloud noise via a compute shader dispatch. */
+	void SetupIceCloudNoise();
+	eastl::unique_ptr<Texture3D> iceCloudNoise = nullptr;
+	bool iceTexturesAttempted = false;
 
 	std::unordered_map<uint32_t, std::string> editorIDs;
 
@@ -188,6 +207,7 @@ public:
 		float iceAbsorptionDistance = 1.f;
 		float iceTransmissionWeight = 1.f;
 		float iceDepthScale = 1.f;
+		float iceScatter = 0.f;
 
 		RE::NiColor coatColor = { 1.f, 1.f, 1.f };
 		float coatStrength = 1.f;

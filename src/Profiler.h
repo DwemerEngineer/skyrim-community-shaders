@@ -119,6 +119,8 @@ public:
 	/**
 	 * @brief Begins a named GPU/CPU timing pass within the current frame.
 	 * @param name Pass identifier (e.g. "Feature::PassName"). Implicitly calls BeginFrame if needed.
+	 * @note Passes do not nest: one begun while another is open emits only its perf event and is not timed.
+	 * A pass repeated within a frame records the sum of its occurrences.
 	 */
 	void BeginPass(const std::string& name);
 
@@ -194,6 +196,8 @@ private:
 	uint32_t framesSinceInit = 0;
 	bool initialized = false;
 	bool frameActive = false;
+	bool passOpen = false;
+	uint32_t nestedPasses = 0;
 	double cpuTicksToMs = 0.0;
 
 	PerfEventCallback beginPerfEvent;

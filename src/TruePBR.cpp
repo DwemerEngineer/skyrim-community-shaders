@@ -5,6 +5,7 @@
 
 #include "Features/InteriorSun.h"
 #include "Features/LinearLighting.h"
+#include "Features/TerrainBlending.h"
 #include "Hooks.h"
 #include "I18n/I18n.h"
 #include "ShaderCache.h"
@@ -39,6 +40,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	iceAbsorptionDistance,
 	iceTransmissionWeight,
 	iceDepthScale,
+	iceScatter,
 	coatColor,
 	coatStrength,
 	coatRoughness,
@@ -207,7 +209,10 @@ void TruePBR::DrawSettings()
 					ImGui::Text("%s", T(TKEY("ice_transmission_weight_tooltip"), "Strength of light passing through the ice. 1 is physically based; lower values make the ice more opaque without changing its surface reflection."));
 				wasEdited |= ImGui::SliderFloat(T(TKEY("ice_depth_scale"), "Depth"), &selectedPbrTextureSet->iceDepthScale, 0.f, 10.f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
 				if (auto _tt = Util::HoverTooltipWrapper())
-					ImGui::Text("%s", T(TKEY("ice_depth_scale_tooltip"), "Depth in meters of the ice below the surface at the lowest point of the height map. Thin ice uses it as its thickness."));
+					ImGui::Text("%s", T(TKEY("ice_depth_scale_tooltip"), "Bulk ice thickness in meters when no baked geometry thickness is present. The optional thickness map scales it; surface displacement does not."));
+				wasEdited |= ImGui::SliderFloat(T(TKEY("ice_scatter"), "Scattering"), &selectedPbrTextureSet->iceScatter, 0.f, 50.f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+				if (auto _tt = Util::HoverTooltipWrapper())
+					ImGui::Text("%s", T(TKEY("ice_scatter_tooltip"), "Scattering per meter from bubbles and cracks inside the ice. 0 is clear ice; higher values turn it milky and let thin parts glow when lit from behind. The RMAOS metallic channel adds bubble density."));
 				ImGui::TreePop();
 			}
 			if (ImGui::TreeNodeEx(T(TKEY("coat"), "Coat"))) {
@@ -413,16 +418,51 @@ void TruePBR::SetupResources()
 void TruePBR::Prepass()
 {
 	SetupDefaultPBRLandTextureSet();
+	iceThicknessResourceDirty = true;
 
 	auto context = globals::d3d::context;
 	if (!glintsNoiseTexture)
 		SetupGlintsTexture();
-	if (!iceEnergyLUTAttempted) {
-		iceEnergyLUTAttempted = true;
+	if (!iceTexturesAttempted) {
+		iceTexturesAttempted = true;
 		SetupIceEnergyLUT();
+		SetupIceCloudNoise();
 	}
 	ID3D11ShaderResourceView* srvs[2] = { glintsNoiseTexture->srv.get(), iceEnergyLUT ? iceEnergyLUT->srv.get() : nullptr };
 	context->PSSetShaderResources(20, ARRAYSIZE(srvs), srvs);
+	// Slot 22 belongs to the height fog
+	ID3D11ShaderResourceView* cloudNoise = iceCloudNoise ? iceCloudNoise->srv.get() : nullptr;
+	context->PSSetShaderResources(23, 1, &cloudNoise);
+}
+
+// Runs a one-off ice bake into a single UAV, restoring the compute state it replaces
+static void DispatchIceBake(ID3D11ComputeShader* program, ID3D11UnorderedAccessView* uav, std::array<UINT, 3> groups, const char* passName)
+{
+	auto context = globals::d3d::context;
+
+	ID3D11ComputeShader* oldShader = nullptr;
+	ID3D11ClassInstance* oldInstance = nullptr;
+	UINT oldNumInstances = 0;
+	ID3D11UnorderedAccessView* oldUAV = nullptr;
+	context->CSGetShader(&oldShader, &oldInstance, &oldNumInstances);
+	context->CSGetUnorderedAccessViews(0, 1, &oldUAV);
+
+	context->CSSetShader(program, nullptr, 0);
+	context->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+	globals::profiler->BeginPass(passName);
+	context->Dispatch(groups[0], groups[1], groups[2]);
+	globals::profiler->EndPass();
+
+	context->CSSetShader(oldShader, &oldInstance, oldNumInstances);
+	context->CSSetUnorderedAccessViews(0, 1, &oldUAV, nullptr);
+
+	// Release COM objects to prevent memory leaks
+	if (oldShader)
+		oldShader->Release();
+	if (oldInstance)
+		oldInstance->Release();
+	if (oldUAV)
+		oldUAV->Release();
 }
 
 void TruePBR::SetupIceEnergyLUT()
@@ -465,42 +505,49 @@ void TruePBR::SetupIceEnergyLUT()
 	iceEnergyLUT->CreateSRV(srv_desc);
 	iceEnergyLUT->CreateUAV(uav_desc);
 
-	// Generate the LUT
-	{
-		auto context = globals::d3d::context;
+	DispatchIceBake(bakeProgram, iceEnergyLUT->uav.get(), { (lutSize + 7) >> 3, (lutSize + 7) >> 3, 1 }, "TruePBR::IceEnergyLUT");
+	bakeProgram->Release();
+}
 
-		struct OldState
-		{
-			ID3D11ComputeShader* shader;
-			ID3D11UnorderedAccessView* uav[1];
-			ID3D11ClassInstance* instance;
-			UINT numInstances;
-		};
+void TruePBR::SetupIceCloudNoise()
+{
+	constexpr uint latticeSize = 65;  // IceVolume.hlsli's CloudNoisePeriod and the repeated first texel
 
-		OldState newer{}, old{};
-		context->CSGetShader(&old.shader, &old.instance, &old.numInstances);
-		context->CSGetUnorderedAccessViews(0, ARRAYSIZE(old.uav), old.uav);
+	D3D11_TEXTURE3D_DESC tex_desc{
+		.Width = latticeSize,
+		.Height = latticeSize,
+		.Depth = latticeSize,
+		.MipLevels = 1,
+		.Format = DXGI_FORMAT_R16_UNORM,
+		.Usage = D3D11_USAGE_DEFAULT,
+		.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+		.CPUAccessFlags = 0,
+		.MiscFlags = 0
+	};
+	D3D11_SHADER_RESOURCE_VIEW_DESC srv_desc = {
+		.Format = tex_desc.Format,
+		.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D,
+		.Texture3D = {
+			.MostDetailedMip = 0,
+			.MipLevels = 1 }
+	};
+	D3D11_UNORDERED_ACCESS_VIEW_DESC uav_desc = {
+		.Format = tex_desc.Format,
+		.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE3D,
+		.Texture3D = { .MipSlice = 0, .FirstWSlice = 0, .WSize = latticeSize }
+	};
 
-		{
-			newer.uav[0] = iceEnergyLUT->uav.get();
-			context->CSSetShader(bakeProgram, nullptr, 0);
-			context->CSSetUnorderedAccessViews(0, ARRAYSIZE(newer.uav), newer.uav, nullptr);
-			context->Dispatch((lutSize + 7) >> 3, (lutSize + 7) >> 3, 1);
-		}
-
-		context->CSSetShader(old.shader, &old.instance, old.numInstances);
-		context->CSSetUnorderedAccessViews(0, ARRAYSIZE(old.uav), old.uav, nullptr);
-
-		// Release COM objects to prevent memory leaks
-		if (old.shader)
-			old.shader->Release();
-		if (old.instance)
-			old.instance->Release();
-		for (auto& uav : old.uav) {
-			if (uav)
-				uav->Release();
-		}
+	auto bakeProgram = reinterpret_cast<ID3D11ComputeShader*>(Util::CompileShader(L"Data\\Shaders\\TruePBR\\IceCloudNoiseCS.hlsl", {}, "cs_5_0"));
+	if (!bakeProgram) {
+		logger::error("Failed to compile ice cloud noise shader!");
+		return;
 	}
+
+	iceCloudNoise = eastl::make_unique<Texture3D>(tex_desc, "TruePBR::IceCloudNoise");
+	iceCloudNoise->CreateSRV(srv_desc);
+	iceCloudNoise->CreateUAV(uav_desc);
+
+	DispatchIceBake(bakeProgram, iceCloudNoise->uav.get(), { (latticeSize + 3) >> 2, (latticeSize + 3) >> 2, (latticeSize + 3) >> 2 }, "TruePBR::IceCloudNoise");
 
 	bakeProgram->Release();
 }
@@ -728,19 +775,27 @@ namespace Permutations
 		constexpr std::array lodObjectsFlags{ Deferred, WorldMap, DoAlphaTest, ProjectedUV };
 		constexpr std::array treeFlags{ Deferred, AnisoLighting, Skinned, DoAlphaTest };
 		constexpr std::array landFlags{ Deferred, AnisoLighting, LandscapeSeams };
+		constexpr std::array iceFlags{ Deferred, AnisoLighting, DoAlphaTest };
 
 		constexpr uint32_t defaultConstantFlags = static_cast<uint32_t>(TruePbr) | static_cast<uint32_t>(VC);
 		constexpr uint32_t projectedUvConstantFlags = static_cast<uint32_t>(TruePbr) | static_cast<uint32_t>(VC) | static_cast<uint32_t>(ProjectedUV);
+		// Specular is reused for ice; its snow dusting uses the projected permutation
+		constexpr uint32_t iceConstantFlags = defaultConstantFlags | static_cast<uint32_t>(Specular);
+		constexpr uint32_t iceProjectedUvConstantFlags = projectedUvConstantFlags | static_cast<uint32_t>(Specular);
 
 		const std::unordered_set<uint32_t> defaultFlagValues = GenerateFlagPermutations(defaultFlags, defaultConstantFlags);
 		const std::unordered_set<uint32_t> projectedUvFlagValues = GenerateFlagPermutations(projectedUvFlags, projectedUvConstantFlags);
 		const std::unordered_set<uint32_t> lodObjectsFlagValues = GenerateFlagPermutations(lodObjectsFlags, defaultConstantFlags);
 		const std::unordered_set<uint32_t> treeFlagValues = GenerateFlagPermutations(treeFlags, defaultConstantFlags);
 		const std::unordered_set<uint32_t> landFlagValues = GenerateFlagPermutations(landFlags, defaultConstantFlags);
+		const std::unordered_set<uint32_t> iceFlagValues = GenerateFlagPermutations(iceFlags, iceConstantFlags);
+		const std::unordered_set<uint32_t> iceProjectedUvFlagValues = GenerateFlagPermutations(iceFlags, iceProjectedUvConstantFlags);
 
 		std::unordered_set<uint32_t> result;
 		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::None, defaultFlagValues, result);
 		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::None, projectedUvFlagValues, result);
+		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::None, iceFlagValues, result);
+		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::None, iceProjectedUvFlagValues, result);
 		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::LODObjects, lodObjectsFlagValues, result);
 		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::LODObjectHD, lodObjectsFlagValues, result);
 		AddLightingShaderDescriptors(SIE::ShaderCache::LightingShaderTechniques::TreeAnim, treeFlagValues, result);
@@ -926,20 +981,21 @@ struct BSLightingShaderProperty_PostLinkObject
 			return;
 		}
 
-		const auto getFloats = [&](const char* name, std::uint32_t count) -> const RE::NiFloatsExtraData* {
+		const auto getFloats = [&](const char* name, std::uint32_t minCount, std::uint32_t maxCount) -> const RE::NiFloatsExtraData* {
 			const auto* extra = property->GetExtraData(name);
 			if (!extra) {
 				return nullptr;
 			}
 			const auto* parameters = netimmerse_cast<const RE::NiFloatsExtraData*>(extra);
-			if (!parameters || parameters->size != count || !parameters->value) {
-				logger::warn("[TruePBR] {} has invalid {} extra data, expected {} floats", stream.inputFilePath, name, count);
+			if (!parameters || parameters->size < minCount || parameters->size > maxCount || !parameters->value) {
+				logger::warn("[TruePBR] {} has invalid {} extra data, expected {} to {} floats", stream.inputFilePath, name, minCount, maxCount);
 				return nullptr;
 			}
 			return parameters;
 		};
-		const auto* thinSurfaceParameters = getFloats("PBRThinSurface", 4);
-		const auto* iceParameters = getFloats("PBRIce", 6);
+		const auto* thinSurfaceParameters = getFloats("PBRThinSurface", 4, 4);
+		const auto* iceParameters = getFloats("PBRIce", 6, 8);
+		const auto* iceThickness = getFloats("PBRIceThickness", 4, 4 * 65535);
 		if (!thinSurfaceParameters && !iceParameters) {
 			return;
 		}
@@ -965,6 +1021,11 @@ struct BSLightingShaderProperty_PostLinkObject
 				applied = true;
 			} else {
 				logger::warn("[TruePBR] {} has non-finite PBRIce parameters", stream.inputFilePath);
+			}
+		}
+		if (iceThickness && source.pbrFlags.any(PBRFlags::Ice)) {
+			if (!source.ApplyNifIceThickness({ iceThickness->value, iceThickness->size })) {
+				logger::warn("[TruePBR] {} has invalid PBRIceThickness samples; using material thickness", stream.inputFilePath);
 			}
 		}
 		if (!applied) {
@@ -1011,6 +1072,10 @@ struct BSLightingShaderProperty_GetRenderPasses
 						auto* material = static_cast<BSLightingShaderMaterialPBR*>(property->material);
 						if (material->glintParameters.enabled || (property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kProjectedUV) && material->projectedMaterialGlintParameters.enabled)) {
 							lightingFlags |= static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::AnisoLighting);
+						}
+						// Ice gets its own pixel shader so other PBR materials do not carry its registers
+						if (material->pbrFlags.any(PBRFlags::Ice) && !material->pbrFlags.any(PBRFlags::TwoLayer, PBRFlags::HairMarschner)) {
+							lightingFlags |= static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::Specular);
 						}
 					}
 				}
@@ -1174,6 +1239,21 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 			shadowState->SetPSTextureFilterMode(5, RE::BSGraphics::TextureFilterMode::kAnisotropic);
 
 			stl::enumeration<PBRShaderFlags> shaderFlags;
+			const auto extensions = BSLightingShaderMaterialPBR::All.find(const_cast<BSLightingShaderMaterialPBR*>(pbrMaterial));
+			if (extensions != BSLightingShaderMaterialPBR::All.end() && extensions->second.iceSnow) {
+				const auto& snow = extensions->second.iceSnow;
+				const auto& data = snow->source->directionalData;
+				// PBR ice has no envmap material lobe; reuse c2 for snow sampling and blending.
+				const float snowBlend = pbrMaterial->GetIceSnowBlend();
+				const float projectionScale = std::isfinite(data.materialUVScale) && data.materialUVScale > 0.f ? 1.f / data.materialUVScale : 1.f;
+				const float normalDampener = std::isfinite(data.normalDampener) ? std::clamp(data.normalDampener, 0.f, 1.f) : 1.f;
+				const std::array<float, 4> parameters{ projectionScale, normalDampener, std::max(snowBlend, 0.f), snowBlend >= 0.f ? 1.f : 0.f };
+				shadowState->SetPSConstant(parameters, RE::BSGraphics::ConstantGroupLevel::PerMaterial, lightingPSConstants.EnvmapData);
+				shaderFlags.set(PBRShaderFlags::IceSnow);
+				if (snow->rmaos) {
+					shaderFlags.set(PBRShaderFlags::IceSnowRMAOS);
+				}
+			}
 			if (!pbrMaterial->pbrFlags.any(PBRFlags::TwoLayer, PBRFlags::HairMarschner)) {
 				if (pbrMaterial->pbrFlags.any(PBRFlags::ThinSurface)) {
 					shaderFlags.set(PBRShaderFlags::ThinSurface);
@@ -1183,7 +1263,10 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 				}
 			}
 			const auto& thinSurfaceParams = pbrMaterial->GetThinSurfaceParameters();
-			std::array<float, 4> lightingEffectParams{ pbrMaterial->GetSubsurfaceBalance(), thinSurfaceParams[0], thinSurfaceParams[1], thinSurfaceParams[2] };
+			// Subsurface balance shares its slot with ice scattering, which the shader takes per game unit
+			const bool isIce = pbrMaterial->pbrFlags.any(PBRFlags::Ice) && !pbrMaterial->pbrFlags.any(PBRFlags::TwoLayer, PBRFlags::HairMarschner);
+			const float subsurfaceBalanceOrIceScatter = isIce ? pbrMaterial->GetIceScatter() * Util::Units::GAME_UNIT_TO_M : pbrMaterial->GetSubsurfaceBalance();
+			std::array<float, 4> lightingEffectParams{ subsurfaceBalanceOrIceScatter, thinSurfaceParams[0], thinSurfaceParams[1], thinSurfaceParams[2] };
 			shadowState->SetPSConstant(lightingEffectParams, RE::BSGraphics::ConstantGroupLevel::PerMaterial, lightingPSConstants.LightingEffectParams);
 			if (pbrMaterial->pbrFlags.any(PBRFlags::TwoLayer)) {
 				shaderFlags.set(PBRShaderFlags::TwoLayer);
@@ -1215,15 +1298,15 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 					shaderFlags.set(PBRShaderFlags::Ice);
 
 					const auto& iceAbsorption = pbrMaterial->GetIceAbsorption();
-					std::array<float, 4> IceParams1;
-					IceParams1[0] = iceAbsorption[0];
-					IceParams1[1] = iceAbsorption[1];
-					IceParams1[2] = iceAbsorption[2];
-					IceParams1[3] = pbrMaterial->GetIceTransmissionWeight();
-					shadowState->SetPSConstant(IceParams1, RE::BSGraphics::ConstantGroupLevel::PerMaterial, lightingPSConstants.IceParams1);
+					std::array<float, 4> PBRParams2;
+					PBRParams2[0] = iceAbsorption[0];
+					PBRParams2[1] = iceAbsorption[1];
+					PBRParams2[2] = iceAbsorption[2];
+					PBRParams2[3] = pbrMaterial->GetIceTransmissionWeight();
+					shadowState->SetPSConstant(PBRParams2, RE::BSGraphics::ConstantGroupLevel::PerMaterial, lightingPSConstants.PBRParams2);
 
-					const float IceParams2 = pbrMaterial->GetIceDepthScale() / Util::Units::GAME_UNIT_TO_M;
-					shadowState->SetPSConstant(IceParams2, RE::BSGraphics::ConstantGroupLevel::PerMaterial, lightingPSConstants.IceParams2);
+					const float IceParams = pbrMaterial->GetIceDepthScale() / Util::Units::GAME_UNIT_TO_M;
+					shadowState->SetPSConstant(IceParams, RE::BSGraphics::ConstantGroupLevel::PerMaterial, lightingPSConstants.IceParams);
 				} else if (pbrMaterial->pbrFlags.any(PBRFlags::Subsurface)) {
 					shaderFlags.set(PBRShaderFlags::Subsurface);
 
@@ -1268,7 +1351,7 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 			}
 
 			{
-				std::array<float, 4> PBRProjectedUVParams1;
+				std::array<float, 3> PBRProjectedUVParams1;
 				PBRProjectedUVParams1[0] = pbrMaterial->GetProjectedMaterialBaseColorScale()[0];
 				PBRProjectedUVParams1[1] = pbrMaterial->GetProjectedMaterialBaseColorScale()[1];
 				PBRProjectedUVParams1[2] = pbrMaterial->GetProjectedMaterialBaseColorScale()[2];
@@ -1371,18 +1454,61 @@ struct BSLightingShader_SetupGeometry
 	static void thunk(RE::BSLightingShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
 	{
 		const auto originalTechnique = shader->currentRawTechnique;
+		BSLightingShaderMaterialPBR* iceMaterial = nullptr;
+		if ((originalTechnique & static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::TruePbr)) != 0 && pass && pass->shaderProperty) {
+			auto* property = pass->shaderProperty;
+			if (IsPBRShaderProperty(property) && !property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kMultiTextureLandscape)) {
+				auto* material = static_cast<BSLightingShaderMaterialPBR*>(property->material);
+				if (material && material->pbrFlags.any(PBRFlags::Ice) && !material->pbrFlags.any(PBRFlags::TwoLayer, PBRFlags::HairMarschner)) {
+					iceMaterial = material;
+				}
+			}
+		}
+		globals::features::truePBR.SetIceThicknessMaterial(iceMaterial);
+		if (iceMaterial) {
+			// Ended by BSLightingShader_RestoreGeometry after the draw
+			globals::features::truePBR.BeginIceDrawTimer();
+		}
 
 		if ((shader->currentRawTechnique & static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::TruePbr)) != 0) {
 			shader->currentRawTechnique |= static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::AmbientSpecular);
 			shader->currentRawTechnique ^= static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::AnisoLighting);
+			// Specular marks ice for the pixel shader lookup only
+			shader->currentRawTechnique &= ~static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::Specular);
 		}
 
 		shader->currentRawTechnique &= ~0b111000u;
 		shader->currentRawTechnique |= (std::min((pass->numLights - 1), 7) << 3);
 
 		func(shader, pass, renderFlags);
+		if (iceMaterial && (originalTechnique & static_cast<uint32_t>(SIE::ShaderCache::LightingShaderFlags::ProjectedUV)) != 0) {
+			const auto extensions = BSLightingShaderMaterialPBR::All.find(iceMaterial);
+			if (extensions != BSLightingShaderMaterialPBR::All.end() && extensions->second.iceSnow) {
+				const auto& snow = extensions->second.iceSnow;
+				auto* shadowState = globals::game::shadowState;
+				const std::array<std::pair<uint32_t, RE::NiSourceTexture*>, 3> textures{ { { 3, snow->color.get() }, { 8, snow->normal.get() }, { 10, snow->rmaos.get() } } };
+				for (const auto& [slot, texture] : textures) {
+					if (texture) {
+						shadowState->SetPSTexture(slot, texture->rendererTexture);
+						shadowState->SetPSTextureAddressMode(slot, RE::BSGraphics::TextureAddressMode::kWrapSWrapT);
+						shadowState->SetPSTextureFilterMode(slot, RE::BSGraphics::TextureFilterMode::kAnisotropic);
+					}
+				}
+			}
+		}
 
 		shader->currentRawTechnique = originalTechnique;
+	}
+	static inline REL::Relocation<decltype(thunk)> func;
+};
+
+struct BSLightingShader_RestoreGeometry
+{
+	static void thunk(RE::BSLightingShader* shader, RE::BSRenderPass* pass, uint32_t renderFlags)
+	{
+		func(shader, pass, renderFlags);
+		// After the chained hooks so the pass nests inside any per-draw perf event
+		globals::features::truePBR.EndIceDrawTimer();
 	}
 	static inline REL::Relocation<decltype(thunk)> func;
 };
@@ -1883,6 +2009,125 @@ struct BSGrassShader_SetupMaterial
 	static inline REL::Relocation<decltype(thunk)> func;
 };
 
+/**
+ * @brief Snow material for an ice reference: its own MATO when that is snow, otherwise the vanilla glacier slab snow.
+ * @param explicitOnly Set when the fallback was chosen, so only meshes with an authored snow blend take it.
+ */
+static RE::BGSMaterialObject* GetIceSnowMaterial(RE::BGSMaterialObject* materialObject, bool& explicitOnly)
+{
+	// Ice statics also carry non-snow MATOs, such as the vanilla IceShader01 sheen, whose textures must not become snow.
+	if (materialObject) {
+		const std::string_view editorID = materialObject->GetFormEditorID();
+		if (!std::ranges::search(editorID, std::string_view("snow"), [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; }).empty()) {
+			explicitOnly = false;
+			return materialObject;
+		}
+	}
+	explicitOnly = true;
+	static auto* const glacierSnow = RE::TESForm::LookupByID<RE::BGSMaterialObject>(0x0005E3F4);  // Skyrim.esm SnowMaterialGlacierSlab
+	return glacierSnow;
+}
+
+/** @brief Fold a multipass snow MATO into the PBR ice material without changing the shared form. */
+static void SetupIceSnow(RE::NiAVObject* root, RE::BGSMaterialObject* materialObject, TruePBR* truePBR)
+{
+	bool explicitOnly = false;
+	auto* snowObject = GetIceSnowMaterial(materialObject, explicitOnly);
+	if (!snowObject) {
+		return;
+	}
+	const auto& data = snowObject->directionalData;
+	const bool validProjection = std::isfinite(data.noiseUVScale) && data.noiseUVScale > 0.f && std::isfinite(data.materialUVScale) && data.materialUVScale > 0.f &&
+	                             std::isfinite(data.falloffScale) && std::isfinite(data.falloffBias) && std::isfinite(data.normalDampener);
+	std::vector<RE::BSGeometry*> snowGeometries;
+	RE::BSVisit::TraverseScenegraphGeometries(root, [&](RE::BSGeometry* geometry) {
+		auto* property = netimmerse_cast<RE::BSLightingShaderProperty*>(geometry->GetGeometryRuntimeData().shaderProperty.get());
+		if (!property || !IsPBRShaderProperty(property) || property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kMultiTextureLandscape, RE::BSShaderProperty::EShaderPropertyFlag::kSkinned, RE::BSShaderProperty::EShaderPropertyFlag::kTreeAnim, RE::BSShaderProperty::EShaderPropertyFlag::kModelSpaceNormals)) {
+			return RE::BSVisit::BSVisitControl::kContinue;
+		}
+		const auto* material = static_cast<const BSLightingShaderMaterialPBR*>(property->material);
+		if (!material->pbrFlags.any(PBRFlags::Ice) || material->pbrFlags.any(PBRFlags::TwoLayer, PBRFlags::HairMarschner)) {
+			return RE::BSVisit::BSVisitControl::kContinue;
+		}
+		// Explicit texture blending needs a snow texture source, not directional
+		// projection flags or valid slope/noise parameters on the MATO.
+		const bool projectedSnow = !explicitOnly && validProjection && (data.flags.any(RE::BSMaterialObject::DIRECTIONAL_DATA::Flag::kSnow) || property->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kMultiIndexSnow, RE::BSShaderProperty::EShaderPropertyFlag::kSnow));
+		if (material->GetIceSnowBlend() >= 0.f || projectedSnow) {
+			snowGeometries.push_back(geometry);
+		}
+		return RE::BSVisit::BSVisitControl::kContinue;
+	});
+	if (snowGeometries.empty()) {
+		return;
+	}
+	snowObject->EnsureLoaded();
+	RE::BSLightingShaderProperty* snowProperty = nullptr;
+	for (const auto& property : snowObject->properties) {
+		auto* lighting = netimmerse_cast<RE::BSLightingShaderProperty*>(property.get());
+		if (!lighting || !lighting->material || lighting->flags.any(RE::BSShaderProperty::EShaderPropertyFlag::kMultiTextureLandscape) ||
+			!static_cast<const RE::BSLightingShaderMaterialBase*>(lighting->material)->diffuseTexture) {
+			continue;
+		}
+		// A MATO can contain a vanilla fallback before its authored PBR material.
+		// Prefer the complete PBR texture set, regardless of property order.
+		if (IsPBRShaderProperty(lighting)) {
+			snowProperty = lighting;
+			break;
+		}
+		if (!snowProperty) {
+			snowProperty = lighting;
+		}
+	}
+	if (!snowProperty) {
+		return;
+	}
+	const auto* snowMaterial = static_cast<const RE::BSLightingShaderMaterialBase*>(snowProperty->material);
+	if (!snowMaterial->diffuseTexture) {
+		return;
+	}
+	auto snow = std::make_shared<BSLightingShaderMaterialPBR::MaterialExtensions::IceSnowData>();
+	snow->source = snowObject;
+	snow->color = snowMaterial->diffuseTexture;
+	snow->normal = snowMaterial->normalTexture ? snowMaterial->normalTexture : globals::game::graphicsState->GetRuntimeData().defaultTextureNormalMap;
+	TruePBR::PBRMaterialObjectData profile;
+	// The legacy snow map in the capture has roughly 0.35 reflectance. Calibrate
+	// it to 0.7 for snow; authored PBR maps and explicit MATO profiles keep theirs.
+	profile.baseColorScale = { 2.f, 2.f, 2.f };
+	profile.roughness = 0.65f;
+	profile.specularLevel = 0.018f;
+	profile.glintParameters.enabled = true;
+	profile.glintParameters.logMicrofacetDensity = 32.f;
+	if (IsPBRShaderProperty(snowProperty)) {
+		const auto* pbrSnow = static_cast<const BSLightingShaderMaterialPBR*>(snowMaterial);
+		snow->rmaos = pbrSnow->rmaosTexture;
+		profile.baseColorScale = { 1.f, 1.f, 1.f };
+		profile.roughness = pbrSnow->GetRoughnessScale();
+		profile.specularLevel = pbrSnow->GetSpecularLevel();
+		profile.glintParameters = pbrSnow->GetGlintParameters();
+	}
+	if (const auto* configured = truePBR->GetPBRMaterialObjectData(snowObject)) {
+		profile = *configured;
+	}
+	for (auto* geometry : snowGeometries) {
+		auto* property = netimmerse_cast<RE::BSLightingShaderProperty*>(geometry->GetGeometryRuntimeData().shaderProperty.get());
+		auto* material = static_cast<BSLightingShaderMaterialPBR*>(property->material);
+		BSLightingShaderMaterialPBR copy;
+		copy.CopyMembers(material);
+		copy.ApplyMaterialObjectData(profile);
+		BSLightingShaderMaterialPBR::All[&copy].iceSnow = snow;
+		BSLightingShaderMaterialPBR::All[&copy].materialObjectData = truePBR->GetPBRMaterialObjectData(snowObject);
+		property->SetMaterial(&copy, true);
+		property->flags.reset(RE::BSShaderProperty::EShaderPropertyFlag::kMultiIndexSnow);
+		property->flags.set(RE::BSShaderProperty::EShaderPropertyFlag::kProjectedUV, RE::BSShaderProperty::EShaderPropertyFlag::kSnow);
+		property->SetupGeometry(geometry);
+		if (auto* multiIndex = geometry->AsMultiIndexTriShape()) {
+			// The MATO owns a separate property on this geometry. Clearing the base
+			// material's snow flag alone leaves that late pass overwriting the blend.
+			multiIndex->GetMultiIndexTrishapeRuntimeData().additionalShaderProperty.reset();
+		}
+	}
+}
+
 struct TESBoundObject_Clone3D
 {
 	static RE::NiAVObject* thunk(RE::TESBoundObject* object, RE::TESObjectREFR* ref, bool arg3)
@@ -1892,6 +2137,7 @@ struct TESBoundObject_Clone3D
 		if (result != nullptr && ref != nullptr && ref->data.objectReference != nullptr && ref->data.objectReference->formType == RE::FormType::Static) {
 			auto* stat = static_cast<RE::TESObjectSTAT*>(ref->data.objectReference);
 			RE::BGSMaterialObject* currentMato = stat->data.materialObj;
+			SetupIceSnow(result, currentMato, truePBR);
 
 			// Resolve PBR MATO data: non-null applies MATO to geometries with
 			// fork-before-write protection; null means no PBR config and is a no-op.
@@ -2022,6 +2268,7 @@ void TruePBR::PostPostLoad()
 
 	logger::info("[TruePBR] Hooking BSLightingShader");
 	stl::write_vfunc<0x6, BSLightingShader_SetupGeometry>(RE::VTABLE_BSLightingShader[0]);
+	stl::write_vfunc<0x7, BSLightingShader_RestoreGeometry>(RE::VTABLE_BSLightingShader[0]);
 	stl::detour_thunk_ignore_func<BSLightingShader_GetPixelTechnique>(REL::RelocationID(101633, 108700));
 
 	logger::info("[TruePBR] Hooking TESLandTexture");
@@ -2076,8 +2323,98 @@ void TruePBR::SetupDefaultPBRLandTextureSet()
 	}
 }
 
+void TruePBR::SetIceThicknessMaterial(BSLightingShaderMaterialPBR* material)
+{
+	auto& descriptor = globals::state->permutationData.ExtraFeatureDescriptor;
+	descriptor &= ~uint(State::ExtraFeatureDescriptors::IceVertexThickness);
+	auto& heightBounds = globals::state->permutationData.IceHeightBounds;
+	heightBounds = {};
+	ID3D11ShaderResourceView* selected = nullptr;
+	ID3D11ShaderResourceView* joinDepth = nullptr;
+	if (material && material->pbrFlags.any(PBRFlags::Ice) && !material->pbrFlags.any(PBRFlags::TwoLayer, PBRFlags::HairMarschner)) {
+		const auto& terrainBlending = globals::features::terrainBlending;
+		if (terrainBlending.loaded && terrainBlending.settings.Enabled && terrainBlending.blendedDepthTexture) {
+			joinDepth = terrainBlending.blendedDepthTexture->srv.get();
+		}
+		const auto it = BSLightingShaderMaterialPBR::All.find(material);
+		if (it != BSLightingShaderMaterialPBR::All.end() && it->second.iceThickness) {
+			auto& data = *it->second.iceThickness;
+			if (!data.uploadAttempted) {
+				data.uploadAttempted = true;
+				try {
+					auto desc = StructuredBufferDesc<std::array<float, 4>>(uint64_t(data.vertices.size()), false, false);
+					desc.Usage = D3D11_USAGE_IMMUTABLE;
+					D3D11_SUBRESOURCE_DATA initial{ .pSysMem = data.vertices.data() };
+					auto buffer = std::make_unique<Buffer>(desc, &initial, "TruePBR::IceVertexThickness");
+					D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+					srvDesc.Format = DXGI_FORMAT_UNKNOWN;
+					srvDesc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+					srvDesc.Buffer.NumElements = uint32_t(data.vertices.size());
+					buffer->CreateSRV(srvDesc);
+					data.buffer = std::move(buffer);
+				} catch (...) {
+					logger::error("[TruePBR] Failed to upload ice thickness; using material thickness");
+				}
+			}
+			if (data.buffer) {
+				selected = data.buffer->srv.get();
+				descriptor |= uint(State::ExtraFeatureDescriptors::IceVertexThickness);
+				heightBounds = { data.heightBounds[0], data.heightBounds[1], 0.f, 0.f };
+			}
+		}
+	}
+	if (currentIceThickness.get() != selected) {
+		currentIceThickness.copy_from(selected);
+		iceThicknessResourceDirty = true;
+	}
+	// The shared depth at t17 is only R16. Reuse the existing R32 prepass copy
+	// for ice crease normals, without replacing another feature's binding.
+	heightBounds[2] = joinDepth ? 1.f : 0.f;
+	if (currentIceJoinDepth.get() != joinDepth) {
+		currentIceJoinDepth.copy_from(joinDepth);
+		iceThicknessResourceDirty = true;
+	}
+	// Depth blending uses this texture as a UAV and can unbind its SRV. Rebind
+	// for each ice draw even when the selected resource pointer is unchanged.
+	if (joinDepth) {
+		iceThicknessResourceDirty = true;
+	}
+}
+
+void TruePBR::BeginIceDrawTimer()
+{
+	if (iceDrawTimerOpen || iceDrawTimers >= kMaxIceDrawTimers) {
+		return;
+	}
+	iceDrawTimers++;
+	iceDrawTimerOpen = true;
+	globals::profiler->BeginPass("TruePBR::Ice");
+}
+
+void TruePBR::EndIceDrawTimer()
+{
+	if (!iceDrawTimerOpen) {
+		return;
+	}
+	iceDrawTimerOpen = false;
+	globals::profiler->EndPass();
+}
+
+void TruePBR::Reset()
+{
+	iceDrawTimers = 0;
+	iceDrawTimerOpen = false;
+}
+
 void TruePBR::SetShaderResources(ID3D11DeviceContext* a_context)
 {
+	if (iceThicknessResourceDirty) {
+		auto* srv = currentIceThickness.get();
+		a_context->VSSetShaderResources(21, 1, &srv);
+		auto* joinDepth = currentIceJoinDepth.get();
+		a_context->PSSetShaderResources(24, 1, &joinDepth);
+		iceThicknessResourceDirty = false;
+	}
 	uint32_t mask = extendedRendererState.PSResourceModifiedBits;
 
 	if (mask == 0) [[likely]] {

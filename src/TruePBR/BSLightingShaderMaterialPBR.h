@@ -34,6 +34,8 @@ enum class PBRShaderFlags : uint32_t
 	Foliage = 1 << 13,
 	ThinSurface = 1 << 14,
 	Ice = 1 << 15,
+	IceSnow = 1 << 16,
+	IceSnowRMAOS = 1 << 17,
 };
 
 /**
@@ -47,10 +49,29 @@ enum class PBRShaderFlags : uint32_t
 class BSLightingShaderMaterialPBR : public RE::BSLightingShaderMaterialBase
 {
 public:
+	/** @brief Position-keyed, local-space thickness samples shared by copies of a baked ice material. */
+	struct IceThicknessData
+	{
+		std::vector<std::array<float, 4>> vertices;
+		std::unique_ptr<Buffer> buffer;
+		uint32_t hash = 0;
+		std::array<float, 2> heightBounds{};
+		bool uploadAttempted = false;
+	};
+
 	struct MaterialExtensions
 	{
+		struct IceSnowData
+		{
+			RE::NiPointer<RE::NiSourceTexture> color;
+			RE::NiPointer<RE::NiSourceTexture> normal;
+			RE::NiPointer<RE::NiSourceTexture> rmaos;
+			RE::BGSMaterialObject* source = nullptr;
+		};
+		std::shared_ptr<IceSnowData> iceSnow;
 		TruePBR::PBRTextureSetData* textureSetData = nullptr;
 		TruePBR::PBRMaterialObjectData* materialObjectData = nullptr;
+		std::shared_ptr<IceThicknessData> iceThickness;
 		/**
 		 * FormID of the TESObjectREFR whose Clone3D call last wrote MATO data to this
 		 * material.  Used by the fork-before-write check to detect when a pooled material
@@ -80,23 +101,23 @@ public:
 	 *
 	 * @return A new heap-allocated BSLightingShaderMaterialPBR instance.
 	 */
-	RE::BSShaderMaterial* Create() override;                                                                                      // 01
+	RE::BSShaderMaterial* Create() override;  // 01
 	/**
 	 * @brief Copies all PBR-specific members from another material, including textures and extensions.
 	 * @param that Source material to copy from (must be BSLightingShaderMaterialPBR).
 	 */
-	void CopyMembers(RE::BSShaderMaterial* that) override;                                                                        // 02
+	void CopyMembers(RE::BSShaderMaterial* that) override;  // 02
 	/**
 	 * @brief Computes a CRC32 hash incorporating all PBR-specific fields and texture paths.
 	 * @param srcHash Initial hash seed.
 	 * @return Combined CRC32 hash for material deduplication.
 	 */
-	std::uint32_t ComputeCRC32(uint32_t srcHash) override;                                                                        // 04
+	std::uint32_t ComputeCRC32(uint32_t srcHash) override;  // 04
 	/**
 	 * @brief Returns the material feature type.
 	 * @return Always returns kDefault to integrate with the vanilla shader dispatch.
 	 */
-	Feature GetFeature() const override;                                                                                          // 06
+	Feature GetFeature() const override;  // 06
 	/**
 	 * @brief Loads PBR textures (RMAOS, emissive, displacement, features) from a texture set.
 	 *
@@ -105,9 +126,9 @@ public:
 	 * @param arg1 Unused argument passed through from the base class.
 	 * @param inTextureSet The texture set to load PBR textures from.
 	 */
-	void OnLoadTextureSet(std::uint64_t arg1, RE::BSTextureSet* inTextureSet) override;                                           // 08
+	void OnLoadTextureSet(std::uint64_t arg1, RE::BSTextureSet* inTextureSet) override;  // 08
 	/** @brief Releases all PBR texture references in addition to base class textures. */
-	void ClearTextures() override;                                                                                                // 09
+	void ClearTextures() override;  // 09
 	/**
 	 * @brief Assigns default textures to any PBR texture slots that are still null.
 	 * @param skinned Whether the mesh is skinned.
@@ -122,12 +143,12 @@ public:
 	 * @param textures Output array to fill with texture pointers.
 	 * @return The number of textures written.
 	 */
-	uint32_t GetTextures(RE::NiSourceTexture** textures) override;                                                                // 0B
+	uint32_t GetTextures(RE::NiSourceTexture** textures) override;  // 0B
 	/**
 	 * @brief Deserializes PBR-specific parameters (coat, fuzz, glint) from a NiStream.
 	 * @param stream The binary stream to read from.
 	 */
-	void LoadBinary(RE::NiStream& stream) override;                                                                               // 0D
+	void LoadBinary(RE::NiStream& stream) override;  // 0D
 
 	/**
 	 * @brief Allocates a scrap-heap temporary for use during BSLightingShaderProperty::LoadBinary.
@@ -148,12 +169,15 @@ public:
 	/** @brief Applies the four finite values in the NIF PBRThinSurface extra-data block. */
 	bool ApplyNifThinSurfaceParameters(std::span<const float> parameters);
 	/**
-	 * @brief Enables ice and applies the six finite values in the NIF PBRIce extra-data block.
+	 * @brief Enables ice and applies six to eight finite values in the NIF PBRIce extra-data block.
 	 *
-	 * The values are the absorption color, the absorption distance in meters, the transmission weight
-	 * and the depth in meters, as in the texture set JSON.
+	 * The values are the absorption color, the absorption distance in meters, the transmission weight,
+	 * the depth in meters and optionally the scattering coefficient per meter, as in the texture set JSON.
+	 * Without the seventh value the scattering keeps its default. An optional eighth value overrides snow blend [0,1].
 	 */
 	bool ApplyNifIceParameters(std::span<const float> parameters);
+	/** @brief Validates PBRIceThickness (local xyz and thickness in game units per sample) and builds a bounded lookup table. */
+	bool ApplyNifIceThickness(std::span<const float> parameters);
 	/**
 	 * @brief Applies projected material object parameters (base color scale, roughness, specular, glint) to this material.
 	 * @param materialObjectData The material object configuration to apply.
@@ -190,6 +214,10 @@ public:
 	float GetIceTransmissionWeight() const;
 	/** @brief Returns the scale applied to the depth light travels through ice. */
 	float GetIceDepthScale() const;
+	/** @brief Returns the ice scattering coefficient per meter. */
+	float GetIceScatter() const;
+	/** @brief Returns the per-NIF surface blend, or -1 to retain projected snow coverage. */
+	float GetIceSnowBlend() const;
 
 	/** @brief Returns the clearcoat layer color (stored in specularColor). */
 	const RE::NiColor& GetCoatColor() const;
@@ -232,6 +260,8 @@ public:
 	std::array<float, 3> iceAbsorption = { 0.f, 0.f, 0.f };
 	float iceTransmissionWeight = 1.f;
 	float iceDepthScale = 1.f;
+	float iceScatter = 0.f;
+	float iceSnowBlend = -1.f;
 
 	float coatRoughness = 1.f;
 	float coatSpecularLevel = 0.04f;
@@ -253,7 +283,7 @@ public:
 	// Subsurface map (subsurface color in rgb, thickness in a) / Coat map (coat color in rgb, coat strength in a)
 	RE::NiPointer<RE::NiSourceTexture> featuresTexture0;
 
-	// Fuzz map (fuzz color in rgb, fuzz weight in a) / Coat normal map (coat normal in rgb, coat roughness in a)
+	// Fuzz map / Coat normal map / Ice snow surface mask in alpha
 	RE::NiPointer<RE::NiSourceTexture> featuresTexture1;
 
 	std::array<float, 3> projectedMaterialBaseColorScale = { 1.f, 1.f, 1.f };

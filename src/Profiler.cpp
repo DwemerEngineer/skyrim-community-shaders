@@ -87,6 +87,8 @@ void Profiler::Release()
 	cpuTotalTimeMs = 0.0f;
 	initialized = false;
 	frameActive = false;
+	passOpen = false;
+	nestedPasses = 0;
 	context = nullptr;
 }
 
@@ -112,6 +114,14 @@ void Profiler::BeginPass(const std::string& name)
 	if (!frameActive)
 		BeginFrame();
 
+	// Passes share one open timer slot, so a nested pass keeps only its perf event
+	if (passOpen) {
+		nestedPasses++;
+		if (beginPerfEvent)
+			beginPerfEvent(name);
+		return;
+	}
+
 	auto& frame = frames[writeFrame];
 	if (frame.activeCount >= kMaxTimers)
 		return;
@@ -120,6 +130,7 @@ void Profiler::BeginPass(const std::string& name)
 	timer.name = name;
 	context->End(timer.begin.get());
 	QueryPerformanceCounter(&timer.cpuBegin);
+	passOpen = true;
 
 	if (beginPerfEvent)
 		beginPerfEvent(name);
@@ -130,9 +141,17 @@ void Profiler::EndPass()
 	if (!initialized || !context || !frameActive)
 		return;
 
-	auto& frame = frames[writeFrame];
-	if (frame.activeCount >= kMaxTimers)
+	if (nestedPasses > 0) {
+		nestedPasses--;
+		if (endPerfEvent)
+			endPerfEvent({});
 		return;
+	}
+	if (!passOpen)
+		return;
+	passOpen = false;
+
+	auto& frame = frames[writeFrame];
 
 	auto& timer = frame.timers[frame.activeCount];
 
@@ -153,6 +172,8 @@ void Profiler::EndFrame()
 		return;
 
 	frameActive = false;
+	passOpen = false;
+	nestedPasses = 0;
 	context->End(frames[writeFrame].disjoint.get());
 	writeFrame = (writeFrame + 1) % kFrameLatency;
 	framesSinceInit++;
@@ -210,9 +231,13 @@ void Profiler::CollectResults()
 				kt.name = timer.name;
 				knownTimers.push_back(std::move(kt));
 			}
-			auto& known = knownTimers[it->second];
-			known.gpu.PushSample(ms);
-			known.cpu.PushSample(timer.cpuMs);
+		}
+
+		// A pass repeated within a frame (e.g. one per draw) records its per-frame total as one sample
+		for (const auto& [name, active] : activeTimers) {
+			auto& known = knownTimers[knownTimerIndex.at(name)];
+			known.gpu.PushSample(active.gpuMs);
+			known.cpu.PushSample(active.cpuMs);
 			known.lastSampleFrame = collectedFrames;
 		}
 	}

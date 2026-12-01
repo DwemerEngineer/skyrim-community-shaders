@@ -70,12 +70,18 @@ namespace Skylighting
 	void ApplySkylighting(inout float3 diffuseColor, inout float3 directionalAmbientColor, float3 albedo, float skylightingDiffuse)
 	{
 		float maxScale = 1.0;
+#	if defined(TRUE_PBR_ICE)
+		// Ice folds the ambient to a constant zero on some paths, which the compiler reports as a division by zero
+		float3 ambientDenominator = max(directionalAmbientColor, 1e-20f);
+#	else
+		float3 ambientDenominator = directionalAmbientColor;
+#	endif
 		if (directionalAmbientColor.x > 0.0)
-			maxScale = min(maxScale, diffuseColor.x / directionalAmbientColor.x);
+			maxScale = min(maxScale, diffuseColor.x / ambientDenominator.x);
 		if (directionalAmbientColor.y > 0.0)
-			maxScale = min(maxScale, diffuseColor.y / directionalAmbientColor.y);
+			maxScale = min(maxScale, diffuseColor.y / ambientDenominator.y);
 		if (directionalAmbientColor.z > 0.0)
-			maxScale = min(maxScale, diffuseColor.z / directionalAmbientColor.z);
+			maxScale = min(maxScale, diffuseColor.z / ambientDenominator.z);
 		directionalAmbientColor *= maxScale;
 
 		diffuseColor = max(0.0, diffuseColor - directionalAmbientColor);

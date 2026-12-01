@@ -63,6 +63,8 @@ void BSLightingShaderMaterialPBR::CopyMembers(RE::BSShaderMaterial* that)
 	iceAbsorption = pbrThat->iceAbsorption;
 	iceTransmissionWeight = pbrThat->iceTransmissionWeight;
 	iceDepthScale = pbrThat->iceDepthScale;
+	iceScatter = pbrThat->iceScatter;
+	iceSnowBlend = pbrThat->iceSnowBlend;
 	coatRoughness = pbrThat->coatRoughness;
 	coatSpecularLevel = pbrThat->coatSpecularLevel;
 	fuzzColor = pbrThat->fuzzColor;
@@ -89,11 +91,15 @@ std::uint32_t BSLightingShaderMaterialPBR::ComputeCRC32(uint32_t srcHash)
 		uint32_t pbrFlags = 0;
 		uint32_t nifThinSurfaceFlags = 0;
 		uint32_t nifIce = 0;
+		uint32_t iceThicknessHash = 0;
+		uint32_t iceSnowSource = 0;
 		float subsurfaceBalance = 0.75f;
 		std::array<float, 3> thinSurfaceParameters = { 0.5f, 0.5f, 1.f };
 		std::array<float, 3> iceAbsorption = { 0.f, 0.f, 0.f };
 		float iceTransmissionWeight = 1.f;
 		float iceDepthScale = 1.f;
+		float iceScatter = 0.f;
+		float iceSnowBlend = -1.f;
 		float coatRoughness = 0.f;
 		float coatSpecularLevel = 0.f;
 		std::array<float, 3> fuzzColor = { 0.f, 0.f, 0.f };
@@ -120,11 +126,19 @@ std::uint32_t BSLightingShaderMaterialPBR::ComputeCRC32(uint32_t srcHash)
 	hashes.pbrFlags = pbrFlags.underlying();
 	hashes.nifThinSurfaceFlags = nifThinSurfaceFlags.underlying();
 	hashes.nifIce = nifIce;
+	if (const auto& snow = All[this].iceSnow) {
+		hashes.iceSnowSource = snow->source->GetFormID();
+	}
+	if (const auto& thickness = All[this].iceThickness) {
+		hashes.iceThicknessHash = thickness->hash;
+	}
 	hashes.subsurfaceBalance = subsurfaceBalance;
 	hashes.thinSurfaceParameters = thinSurfaceParameters;
 	hashes.iceAbsorption = iceAbsorption;
 	hashes.iceTransmissionWeight = iceTransmissionWeight;
 	hashes.iceDepthScale = iceDepthScale;
+	hashes.iceScatter = iceScatter;
+	hashes.iceSnowBlend = iceSnowBlend;
 	hashes.coatRoughness = coatRoughness * 100.f;
 	hashes.coatSpecularLevel = coatSpecularLevel * 100.f;
 	hashes.fuzzColor[0] = fuzzColor[0] * 100.f;
@@ -191,6 +205,7 @@ void BSLightingShaderMaterialPBR::ApplyTextureSetData(const TruePBR::PBRTextureS
 	iceAbsorption = GetIceAbsorptionCoefficients(textureSetData.iceAbsorptionColor, textureSetData.iceAbsorptionDistance);
 	iceTransmissionWeight = std::clamp(textureSetData.iceTransmissionWeight, 0.f, 1.f);
 	iceDepthScale = std::clamp(textureSetData.iceDepthScale, 0.f, 10.f);
+	iceScatter = std::clamp(textureSetData.iceScatter, 0.f, 50.f);
 
 	if (pbrFlags.any(PBRFlags::TwoLayer)) {
 		specularColor = textureSetData.coatColor;
@@ -227,7 +242,7 @@ bool BSLightingShaderMaterialPBR::ApplyNifThinSurfaceParameters(std::span<const 
 
 bool BSLightingShaderMaterialPBR::ApplyNifIceParameters(std::span<const float> parameters)
 {
-	if (parameters.size() != 6 || std::ranges::any_of(parameters, [](float value) { return !std::isfinite(value); })) {
+	if (parameters.size() < 6 || parameters.size() > 8 || std::ranges::any_of(parameters, [](float value) { return !std::isfinite(value); })) {
 		return false;
 	}
 
@@ -236,7 +251,69 @@ bool BSLightingShaderMaterialPBR::ApplyNifIceParameters(std::span<const float> p
 	iceAbsorption = GetIceAbsorptionCoefficients(RE::NiColor(parameters[0], parameters[1], parameters[2]), parameters[3]);
 	iceTransmissionWeight = std::clamp(parameters[4], 0.f, 1.f);
 	iceDepthScale = std::clamp(parameters[5], 0.f, 10.f);
+	if (parameters.size() >= 7) {
+		iceScatter = std::clamp(parameters[6], 0.f, 50.f);
+	}
+	iceSnowBlend = parameters.size() == 8 ? std::clamp(parameters[7], 0.f, 1.f) : -1.f;
 	return true;
+}
+
+bool BSLightingShaderMaterialPBR::ApplyNifIceThickness(std::span<const float> parameters)
+{
+	if (parameters.empty() || parameters.size() % 4 != 0 || parameters.size() > 4 * 65535 ||
+		std::ranges::any_of(parameters, [](float value) { return !std::isfinite(value); })) {
+		return false;
+	}
+
+	// Weld texture seams by position without depending on the renderer's vertex/index-buffer allocation.
+	std::map<std::array<uint32_t, 3>, float> samples;
+	std::array<float, 2> heightBounds{ parameters[2], parameters[2] };
+	for (size_t i = 0; i < parameters.size(); i += 4) {
+		if (parameters[i + 3] <= 0.f || parameters[i + 3] > 1e6f) {
+			return false;
+		}
+		std::array<uint32_t, 3> position;
+		heightBounds[0] = std::min(heightBounds[0], parameters[i + 2]);
+		heightBounds[1] = std::max(heightBounds[1], parameters[i + 2]);
+		for (size_t axis = 0; axis < 3; ++axis) {
+			position[axis] = parameters[i + axis] == 0.f ? 0 : std::bit_cast<uint32_t>(parameters[i + axis]);
+		}
+		const auto [it, inserted] = samples.try_emplace(position, parameters[i + 3]);
+		if (!inserted) {
+			it->second = std::min(it->second, parameters[i + 3]);
+		}
+	}
+
+	auto thickness = std::make_shared<IceThicknessData>();
+	thickness->heightBounds = heightBounds;
+	thickness->hash = RE::detail::GenerateCRC32({ reinterpret_cast<const std::uint8_t*>(parameters.data()), parameters.size_bytes() });
+	for (size_t count = std::bit_ceil(samples.size() * 2); count <= (1u << 20); count *= 2) {
+		thickness->vertices.assign(count, { 0.f, 0.f, 0.f, -1.f });
+		bool complete = true;
+		for (const auto& [position, depth] : samples) {
+			// Must match IceThicknessHash in Lighting.hlsl.
+			uint32_t hash = (position[0] * 0x8da6b343u) ^ (position[1] * 0xd8163841u) ^ (position[2] * 0xcb1ab31fu);
+			hash ^= hash >> 16;
+			bool inserted = false;
+			for (size_t probe = 0; probe < 8; ++probe) {
+				auto& entry = thickness->vertices[(hash + probe) & (count - 1)];
+				if (entry[3] < 0.f) {
+					entry = { std::bit_cast<float>(position[0]), std::bit_cast<float>(position[1]), std::bit_cast<float>(position[2]), depth };
+					inserted = true;
+					break;
+				}
+			}
+			if (!inserted) {
+				complete = false;
+				break;
+			}
+		}
+		if (complete) {
+			All[this].iceThickness = std::move(thickness);
+			return true;
+		}
+	}
+	return false;
 }
 
 void BSLightingShaderMaterialPBR::ApplyMaterialObjectData(const TruePBR::PBRMaterialObjectData& materialObjectData)
@@ -439,6 +516,16 @@ float BSLightingShaderMaterialPBR::GetIceTransmissionWeight() const
 float BSLightingShaderMaterialPBR::GetIceDepthScale() const
 {
 	return iceDepthScale;
+}
+
+float BSLightingShaderMaterialPBR::GetIceScatter() const
+{
+	return iceScatter;
+}
+
+float BSLightingShaderMaterialPBR::GetIceSnowBlend() const
+{
+	return iceSnowBlend;
 }
 
 const RE::NiColor& BSLightingShaderMaterialPBR::GetCoatColor() const

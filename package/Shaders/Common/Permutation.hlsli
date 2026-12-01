@@ -94,6 +94,7 @@ namespace Permutation
 		static const int THLand5HasDisplacement = (1 << 5);
 		static const int THLandHasDisplacement = (1 << 9);
 		static const int TVMeshVariation = (1 << 10);
+		static const int IceVertexThickness = (1 << 11);
 	}
 
 	cbuffer PerShader : register(b4)
@@ -107,6 +108,7 @@ namespace Permutation
 		uint BaseTextureIsWorking;
 		uint RenderToUI;
 		float GrassCanopyHeight;  // Model-space height of the grass mesh being drawn
+		float4 IceHeightBounds;   // Local-space min/max Z in xy; z selects the full-precision ice join depth
 	};
 
 }

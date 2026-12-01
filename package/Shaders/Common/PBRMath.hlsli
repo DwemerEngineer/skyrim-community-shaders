@@ -3,6 +3,7 @@
 
 #include "Common/BRDF.hlsli"
 #include "Common/ColorManagement.hlsli"
+#include "Common/Game.hlsli"
 #include "Common/Math.hlsli"
 
 namespace PBR
@@ -18,8 +19,20 @@ namespace PBR
 		static const float MinGlintDensityRandomization = 0.0f;
 		static const float MaxGlintDensityRandomization = 5.0f;
 		static const float IceIOR = 1.31f;
-		static const float IceF0 = 0.018f;               // IORToF0(IceIOR)
-		static const float IceDepthBlur = 4.0f / 70.0f;  // Inner layer mip bias growth per game unit of depth at roughness 1, about 4 per meter
+		static const float IceF0 = 0.018f;                             // IORToF0(IceIOR)
+		static const float IceScatteringAnisotropy = 0.75f;            // Henyey-Greenstein g of scattering in ice
+		static const float IceForwardPeak = 0.5625f;                   // Delta-Eddington share of scattering kept in the forward peak, g^2
+		static const float IceTruncatedAnisotropy = 0.75f / 1.75f;     // Anisotropy of the scattering outside the peak, g / (1 + g)
+		static const uint IceScatteringOctaves = 3;                    // Single scattering and two multiple scattering octaves
+		static const float IceOctaveExtinctionScale = 0.5f;            // Extinction scale per octave, lets multiple scattering reach deeper. IceSlabScattering relies on it being one half.
+		static const float IceOctaveAnisotropyScale = 0.5f;            // Anisotropy scale per octave, spreads multiple scattering wider
+		static const float IceDiffuseInterfaceTransmittance = 0.935f;  // 1 - hemispherical Fresnel reflectance at IceIOR
+		static const float IceDiffuseRefractedCosine = 0.836f;         // Cosine-weighted mean cosine of diffuse light refracted into the ice at IceIOR
+		static const float IceMultipleScatteringPenetration = 4.0f;    // Optical depth beyond which the slab traps no further multiply scattered light
+		static const float IceBubbleScale = 4.0f;                      // Scattering gain at full bubble density
+		static const float IceClearScatteringRatio = 0.25f;            // Residual scattering between the authored bubble/fissure regions
+		static const float IceBaseTransmission = 0.4f;                 // Artistic basal attenuation of volume light
+		static const float IceBubbleDepth = 0.1f;                      // Texture-space depth of the deepest bubble plane at full ice depth, as the parallax height
 	}
 
 	namespace Flags
@@ -28,18 +41,40 @@ namespace PBR
 		static const uint HasDisplacement = (1 << 1);
 		static const uint HasFeatureTexture0 = (1 << 2);
 		static const uint HasFeatureTexture1 = (1 << 3);
+#if defined(TRUE_PBR_ICE)
+		// Ice never combines with these models, so the ice permutation compiles them out
+		static const uint Subsurface = 0;
+		static const uint TwoLayer = 0;
+		static const uint ColoredCoat = 0;
+		static const uint InterlayerParallax = 0;
+		static const uint CoatNormal = 0;
+#else
 		static const uint Subsurface = (1 << 4);
 		static const uint TwoLayer = (1 << 5);
 		static const uint ColoredCoat = (1 << 6);
 		static const uint InterlayerParallax = (1 << 7);
 		static const uint CoatNormal = (1 << 8);
+#endif
 		static const uint Fuzz = (1 << 9);
+#if defined(TRUE_PBR_ICE)
+		static const uint HairMarschner = 0;
+#else
 		static const uint HairMarschner = (1 << 10);
+#endif
 		static const uint Glint = (1 << 11);
 		static const uint ProjectedGlint = (1 << 12);
 		static const uint Foliage = (1 << 13);
 		static const uint ThinSurface = (1 << 14);
+#if defined(TRUE_PBR_ICE)
 		static const uint Ice = (1 << 15);
+		static const uint IceSnow = (1 << 16);
+		static const uint IceSnowRMAOS = (1 << 17);
+#else
+		// Ice draws use the TRUE_PBR_ICE permutation, so its branches compile out of every other one
+		static const uint Ice = 0;
+		static const uint IceSnow = 0;
+		static const uint IceSnowRMAOS = 0;
+#endif
 	}
 
 	bool IsFoliageMaterial(uint flags)
@@ -60,6 +95,15 @@ namespace PBR
 		return false;
 #else
 		return IsFoliageMaterial(flags) || (flags & Flags::ThinSurface) != 0;
+#endif
+	}
+
+	bool IsIceMaterial(uint flags)
+	{
+#if defined(LANDSCAPE) || defined(LODLANDSCAPE)
+		return false;
+#else
+		return (flags & Flags::Ice) != 0;
 #endif
 	}
 
@@ -162,22 +206,159 @@ namespace PBR
 		return saturate(1.0f - compensation * SpecularDirectionalAlbedo(Constants::IceF0, roughness, NdotX).x);
 	}
 
+	/// @brief Cosine of a direction refracted into the ice
+	/// @param NdotX Dot product of normal and the outside direction
+	/// @note Never below cos(49.8) at IOR 1.31, so dividing by it is safe.
+	float IceRefractedCosine(float NdotX)
+	{
+		return sqrt(1.0f - (1.0f - NdotX * NdotX) / (Constants::IceIOR * Constants::IceIOR));
+	}
+
 	/// @brief Length of the path to a given depth inside the ice for light refracted from an outside direction
 	/// @param depth Depth below the surface in game units
 	/// @param NdotX Dot product of normal and the outside direction
-	/// @note The refracted cosine never drops below cos(49.8) at IOR 1.31, so the division is safe.
 	float IcePathLength(float depth, float NdotX)
 	{
-		float cosThetaT = sqrt(1.0f - (1.0f - NdotX * NdotX) / (Constants::IceIOR * Constants::IceIOR));
-		return max(depth, 0.0f) / cosThetaT;
+		return max(depth, 0.0f) / IceRefractedCosine(NdotX);
 	}
 
 	/// @brief Beer-Lambert transmittance through ice
-	/// @param absorption Absorption coefficient per game unit
+	/// @param extinction Extinction coefficient per game unit
 	/// @param pathLength Path length in game units
-	float3 IceAbsorption(float3 absorption, float pathLength)
+	float3 IceAbsorption(float3 extinction, float pathLength)
 	{
-		return exp(-absorption * pathLength);
+		return exp(-extinction * pathLength);
+	}
+
+	// GGX roughness and variance mappings from [Belcour 2018, "Efficient Rendering of Layered Materials using an Atomic Decomposition with Statistical Operators"]
+	float RoughnessToVariance(float alpha)
+	{
+		float a = pow(saturate(alpha), 1.1f);
+		return a / max(1.0f - a, EPSILON_DIVISION);
+	}
+
+	float VarianceToRoughness(float variance)
+	{
+		return pow(saturate(variance / (1.0f + variance)), 1.0f / 1.1f);
+	}
+
+	/// @brief Darken thick bulk ice without restarting a colour ramp in each separate mesh.
+	float IceHeightAttenuation(float normalDepth)
+	{
+		return lerp(Constants::IceBaseTransmission, 1.0f, exp(-max(normalDepth, 0.0f) * (GAME_UNIT_TO_M / 64.0f)));
+	}
+
+	/// @brief Roughness of the transmission lobe widened by forward-peak scattering along a path through the ice
+	/// @param roughness Perceptual roughness of the surface [0,1]
+	/// @param peakScattering Scattering coefficient of the forward peak per game unit
+	/// @param pathLength Path length in game units
+	/// @return Perceptual roughness of the transmitted lobe
+	/// @note [Belcour 2018]: each forward event adds the variance of the Henyey-Greenstein lobe.
+	float IceTransmissionRoughness(float roughness, float peakScattering, float pathLength)
+	{
+		const float g = Constants::IceScatteringAnisotropy;
+		const float phaseVariance = pow((1.0f - g) / g, 0.8f) / (1.0f + g);
+		float alpha = roughness * roughness;
+		float forwardEvents = peakScattering * max(pathLength, 0.0f);
+		return sqrt(clamp(VarianceToRoughness(RoughnessToVariance(alpha) + forwardEvents * phaseVariance), alpha, 1.0f));
+	}
+
+	/// @brief Henyey-Greenstein phase function
+	/// @param g Anisotropy [-1,1]
+	/// @param cosTheta Cosine of the scattering angle
+	float HenyeyGreenstein(float g, float cosTheta)
+	{
+		float g2 = g * g;
+		float d = 1.0f + g2 - 2.0f * g * cosTheta;
+		return (1.0f - g2) / (4.0f * Math::PI * d * sqrt(d));
+	}
+
+	/// @brief Schlick's approximation of the Henyey-Greenstein phase function, without its square root
+	/// @param g Henyey-Greenstein anisotropy [-1,1]
+	/// @param cosTheta Cosine of the scattering angle
+	/// @note [Blasi et al. 1993, "A Physically-Based Monte Carlo Rendering"]. Constant g folds k at compile time.
+	float SchlickPhase(float g, float cosTheta)
+	{
+		float k = 1.55f * g - 0.55f * g * g * g;
+		float d = 1.0f - k * cosTheta;
+		return (1.0f - k * k) / (4.0f * Math::PI * d * d);
+	}
+
+	/// @brief Phase function of each scattering octave outside the forward peak, whose anisotropy shrinks by the octave scale
+	/// @param cosTheta Cosine of the scattering angle
+	/// @param phase Phase function value per octave
+	/// @note Only the single scattering lobe keeps the exact form; Schlick stays within 5% of the wider octaves but 17% of it.
+	void IceOctavePhases(float cosTheta, out float phase[Constants::IceScatteringOctaves])
+	{
+		float g = Constants::IceTruncatedAnisotropy;
+		[unroll] for (uint octave = 0; octave < Constants::IceScatteringOctaves; octave++)
+		{
+			phase[octave] = octave == 0 ? HenyeyGreenstein(g, cosTheta) : SchlickPhase(g, cosTheta);
+			g *= Constants::IceOctaveAnisotropyScale;
+		}
+	}
+
+	/// @brief Light-independent factor of the scattering orders beyond the octaves of IceSlabScattering
+	/// @param extinction Extinction coefficient per game unit
+	/// @param singleScatteringAlbedo Scattering outside the forward peak over the extinction
+	/// @param depth Slab thickness in game units
+	/// @note After each interaction light escapes the slab with the mean escape probability or scatters again, summed in closed form,
+	/// and half of the diffused light leaves toward the viewer. Light past the penetration depth is not trapped.
+	float3 IceMultipleScatteringTail(float3 extinction, float3 singleScatteringAlbedo, float depth)
+	{
+		float3 escapeDepth = 2.0f * min(extinction * max(depth, 0.0f), Constants::IceMultipleScatteringPenetration);
+		float3 escape = escapeDepth < 1e-3f ? 1.0f - 0.5f * escapeDepth : (1.0f - exp(-escapeDepth)) / max(escapeDepth, 1e-3f);
+		float3 recirculation = 1.0f - escape;
+		float3 albedo2 = singleScatteringAlbedo * singleScatteringAlbedo;
+		return (0.5f / Math::PI) * albedo2 * albedo2 * recirculation * recirculation * recirculation * escape / (1.0f - singleScatteringAlbedo * recirculation);
+	}
+
+	/// @brief Light a homogeneous slab of ice scatters toward the viewer
+	/// @param extinction Extinction coefficient per game unit
+	/// @param singleScatteringAlbedo Scattering outside the forward peak over the extinction
+	/// @param multipleScatteringTail Light-independent orders beyond the octaves from IceMultipleScatteringTail
+	/// @param depth Slab thickness in game units
+	/// @param lightCosine Cosine of the refracted light direction
+	/// @param viewCosine Cosine of the refracted view direction
+	/// @param viewAttenuation Attenuation of the refracted view path to the slab bottom at the full extinction, shared by all lights
+	/// @param phase Phase function per octave from IceOctavePhases
+	/// @param backLit Whether the light enters through the far side of the slab
+	/// @param singleScatteringScale Weight of the closed-form single scattering, which a caller may integrate itself
+	/// @return Scattering BRDF without the interface transmittances
+	/// @note Closed-form slab single scattering [Hanrahan and Krueger 1993]. Multiple scattering adds octaves with reduced extinction
+	/// and anisotropy [Wrenninge et al. 2013, "Oz: The Great and Volumetric"; Hillaire 2016, "Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite"].
+	/// The scattering scale per octave is the single scattering albedo, which stays below the extinction scale.
+	float3 IceSlabScattering(float3 extinction, float3 singleScatteringAlbedo, float3 multipleScatteringTail, float depth, float lightCosine, float viewCosine,
+		float3 viewAttenuation, float phase[Constants::IceScatteringOctaves], bool backLit, float singleScatteringScale)
+	{
+		float3 result = 0.0f;
+		lightCosine = max(lightCosine, EPSILON_DOT_CLAMP);
+		viewCosine = max(viewCosine, EPSILON_DOT_CLAMP);
+		float cosineDifference = viewCosine - lightCosine;
+		// Flattened branches can evaluate the unused quotient at equal cosines.
+		float safeCosineDifference = cosineDifference < 0.0f ? min(cosineDifference, -1e-3f) : max(cosineDifference, 1e-3f);
+		float3 albedo = singleScatteringAlbedo;
+		float3 opticalDepth = extinction * max(depth, 0.0f);
+		float3 lightTransmittance = exp(-opticalDepth / lightCosine);
+		float3 lightAttenuation = lightTransmittance;
+		[unroll] for (uint octave = 0; octave < Constants::IceScatteringOctaves; octave++)
+		{
+			float3 slab;
+			[flatten] if (!backLit)
+				slab = (1.0f - viewAttenuation * lightAttenuation) / (lightCosine + viewCosine);
+			else if (abs(cosineDifference) < 1e-3f)
+				slab = opticalDepth / (viewCosine * viewCosine) * viewAttenuation;
+			else slab = (viewAttenuation - lightAttenuation) / safeCosineDifference;
+			result += (octave == 0 ? singleScatteringScale : 1.0f) * albedo * phase[octave] * slab;
+			// Each further octave stands for one more scattering event, which keeps only the albedo's share and colors the light.
+			// Halving the optical depth takes the square root of each attenuation.
+			opticalDepth *= Constants::IceOctaveExtinctionScale;
+			viewAttenuation = sqrt(viewAttenuation);
+			lightAttenuation = sqrt(lightAttenuation);
+			albedo *= singleScatteringAlbedo;
+		}
+		// The remaining orders take the light that interacts at all
+		return result + (1.0f - lightTransmittance) * multipleScatteringTail;
 	}
 
 	/// @brief Dominant direction of the rough transmission lobe for the view ray entering the ice

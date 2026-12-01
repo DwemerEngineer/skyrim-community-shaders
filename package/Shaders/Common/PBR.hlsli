@@ -8,6 +8,7 @@
 #include "Common/PBRMath.hlsli"
 #include "Common/Shading.hlsli"
 #include "Common/SharedData.hlsli"
+#include "TruePBR/IceSnow.hlsli"
 
 namespace PBR
 {
@@ -296,21 +297,51 @@ namespace PBR
 #if !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
 			[branch] if ((PBRFlags & Flags::Ice) != 0)
 			{
-				// Exact Fresnel and energy-compensated lobes. The base below is lit and seen through the absorbing depth.
+				// Exact Fresnel and energy-compensated lobes. Glints shape the reflection only.
 				float D = BRDF::D_GGX(material.Roughness, satNdotH);
+#	if defined(GLINT)
+				[branch] if (material.GlintLogMicrofacetDensity > 1.1f)
+				{
+					float Dmax = BRDF::D_GGX(material.Roughness, 1.0f);
+					D = Glints::SampleGlints2023NDF(material.Noise, material.GlintLogMicrofacetDensity, material.GlintMicrofacetRoughness,
+						material.GlintDensityRandomization, material.GlintCache, mul(tbnTr, H).x, D, Dmax)
+					        .x;
+				}
+#	endif
 				float visibility = BRDF::Vis_SmithJoint(material.Roughness, specularNdotV, max(specularNdotL, EPSILON_DOT_CLAMP));
 				F = BRDF::F_DielectricCos(Constants::IceIOR, satVdotH);
 				Fr = D * visibility * F * material.IceEnergyCompensation.x;
-				float3 lightTransmittance = IceInterfaceTransmittance(material.Roughness, satNdotL, material.IceEnergyCompensation.x) *
-				                            IceAbsorption(material.IceAbsorption, IcePathLength(material.IceDepth, satNdotL));
-				kD = (1.0f - material.IceTransmissionWeight) * lightTransmittance * material.IceViewTransmittance;
 
-				[branch] if (NdotL < 0.0f && material.IceTransmissionWeight > 0.0f)
+				// The opaque surface and the ice volume share the incident energy. Clear ice has no diffuse backing layer.
+				float iceNdotL = saturate(abs(NdotL));
+				float lightInterface = IceInterfaceTransmittance(material.Roughness, iceNdotL, material.IceEnergyCompensation.x);
+				kD = (1.0f - material.IceTransmissionWeight) * lightInterface;
+				float3 refractedLight = refract(-L, NdotL >= 0.0f ? N : -N, 1.0f / Constants::IceIOR);
+				float phase[Constants::IceScatteringOctaves];
+				IceOctavePhases(dot(refractedLight, -material.IceRefractedView), phase);
+				float lightCosine = IceRefractedCosine(iceNdotL);
+				float scatteringInterfaces = lightInterface * material.IceViewInterface * iceNdotL * context.iceSunScatteringScale;
+				float3 slabScattering = IceSlabScattering(material.IceExtinction, material.IceScatteringAlbedo, material.IceMultipleScatteringTail, material.IceDepth, lightCosine, material.IceViewCosine,
+											material.IceViewAttenuation, phase, NdotL < 0.0f, 1.0f - context.iceSunPathWeight) *
+				                        scatteringInterfaces;
+				// Single scattering marched through the shadow map already carries the light's occlusion
+				float3 marchedScattering = context.iceSunPathWeight * material.IceScattering * phase[0] * context.iceSunPath / lightCosine * scatteringInterfaces;
+
+				[branch] if (NdotL >= 0.0f)
 				{
-					// A light behind the ice shows through the exit face, which carries the leaving-side compensation
-					float transmission = IceTransmissionLobe(material.Roughness, N, V, L) * material.IceEnergyCompensation.y * material.IceTransmissionWeight;
-					lightingOutput.transmission += transmission * IceAbsorption(material.IceAbsorption, IcePathLength(material.IceDepth, satNdotV)) * softLightColor;
+					lightingOutput.transmission += material.IceHeightAttenuation * material.IceTransmissionWeight * (slabScattering * detailedLightColor + marchedScattering * context.lightColor);
 				}
+				else
+				{
+					// A light behind the ice enters through the clear share of the far side. Its unscattered part leaves through the exit face, which carries the leaving-side compensation.
+					float3 backLightColor = softLightColor * context.backTransmissionVisibility * material.IceTransmissionWeight;
+					float transmission = IceTransmissionLobe(material.Roughness, N, V, L) * material.IceEnergyCompensation.y;
+					lightingOutput.transmission += material.IceHeightAttenuation * ((slabScattering + transmission * material.IceViewAttenuation) * backLightColor +
+																					   marchedScattering * context.lightColor * context.backTransmissionVisibility * material.IceTransmissionWeight);
+				}
+				if ((PBRFlags & Flags::IceSnow) != 0)
+					IceSnow::AddDirect(lightingOutput, material, slabScattering + marchedScattering, detailedLightColor,
+						softLightColor * context.backTransmissionVisibility, lightInterface, iceNdotL, NdotL >= 0.0f);
 			}
 #endif
 
@@ -426,12 +457,24 @@ namespace PBR
 #if !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
 			[branch] if ((PBRFlags & Flags::Ice) != 0)
 			{
-				// Ambient light reaches the base and returns along the view path. The clear share sees through the ice instead.
+				// The base texture colors the opaque share at the surface; the transmitting share is the scattering volume.
 				lobeWeights.specular *= material.IceEnergyCompensation.x;
-				lobeWeights.diffuse = material.BaseColor * (1.0f - material.IceTransmissionWeight) * material.IceViewTransmittance * material.IceViewTransmittance;
-				lobeWeights.iceTransmission = material.IceTransmissionWeight * material.IceViewTransmittance;
+				float isotropicPhase[Constants::IceScatteringOctaves];
+				[unroll] for (uint octave = 0; octave < Constants::IceScatteringOctaves; octave++)
+					isotropicPhase[octave] = 1.0f / (4.0f * Math::PI);
+				float slabWeight = Math::PI * Constants::IceDiffuseInterfaceTransmittance * material.IceViewInterface;
+				float3 frontScattering = IceSlabScattering(material.IceExtinction, material.IceScatteringAlbedo, material.IceMultipleScatteringTail, material.IceDepth, Constants::IceDiffuseRefractedCosine, material.IceViewCosine, material.IceViewAttenuation, isotropicPhase, false, 1.0f);
+				lobeWeights.diffuse = material.IceHeightAttenuation * material.IceTransmissionWeight * slabWeight * frontScattering +
+				                      (1.0f - material.IceTransmissionWeight) * material.BaseColor * material.IceViewInterface;
+				float3 backScattering = IceSlabScattering(material.IceExtinction, material.IceScatteringAlbedo, material.IceMultipleScatteringTail, material.IceDepth, Constants::IceDiffuseRefractedCosine, material.IceViewCosine, material.IceViewAttenuation, isotropicPhase, true, 1.0f);
+				lobeWeights.backTransmission = material.IceHeightAttenuation * material.IceTransmissionWeight * slabWeight *
+				                               backScattering;
+				// The clear share sees through the ice instead
+				lobeWeights.iceTransmission = material.IceHeightAttenuation * material.IceTransmissionWeight * material.IceViewTransmittance;
 				// A parallel back face reflects part of that light out along the mirror direction
 				lobeWeights.specular += lobeWeights.iceTransmission * lobeWeights.specular * material.IceViewTransmittance;
+				if ((PBRFlags & Flags::IceSnow) != 0)
+					IceSnow::AddIndirect(lobeWeights, material, slabWeight, frontScattering, backScattering);
 			}
 #endif
 

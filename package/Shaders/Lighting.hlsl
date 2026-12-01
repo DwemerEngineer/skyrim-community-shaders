@@ -93,8 +93,20 @@ struct VS_OUTPUT
 	float4 FogParam: COLOR1;
 
 	float3 ModelPosition: TEXCOORD12;
+	// Lighting vertex shaders are shared by PBR and non-PBR pixel shaders.
+	float IceDepth: TEXCOORD13;
 };
 #ifdef VSHADER
+
+StructuredBuffer<float4> IceThicknessVertices : register(t21);
+
+// Position keys survive changes to index buffers and shared vertex-buffer offsets.
+uint IceThicknessHash(uint3 position)
+{
+	position = (position & 0x7fffffffu) == 0 ? 0 : position;
+	uint hash = (position.x * 0x8da6b343u) ^ (position.y * 0xd8163841u) ^ (position.z * 0xcb1ab31fu);
+	return hash ^ (hash >> 16);
+}
 
 cbuffer PerTechnique : register(b0)
 {
@@ -280,6 +292,26 @@ VS_OUTPUT main(VS_INPUT input)
 	vsout.FogParam.w = fogColorParam;
 
 	vsout.ModelPosition = input.Position.xyz;
+	vsout.IceDepth = 0.0f;
+	[branch] if ((Permutation::ExtraFeatureDescriptor & Permutation::ExtraFeatureFlags::IceVertexThickness) != 0)
+	{
+		uint count, stride;
+		IceThicknessVertices.GetDimensions(count, stride);
+		[branch] if (count > 0)
+		{
+			uint slot = IceThicknessHash(asuint(input.Position.xyz));
+			[loop] for (uint probe = 0; probe < 8; probe++)
+			{
+				float4 entry = IceThicknessVertices[(slot + probe) & (count - 1)];
+				if (entry.w < 0.0f)
+					break;
+				if (all(entry.xyz == input.Position.xyz)) {
+					vsout.IceDepth = entry.w * length(World[0].xyz);
+					break;
+				}
+			}
+		}
+	}
 
 	return vsout;
 }
@@ -525,7 +557,7 @@ cbuffer PerMaterial : register(b1)
 	float4 LODTexParams : packoffset(c0);  // TerrainTexOffset in xy, LodBlendingEnabled in z
 #	if !(defined(LANDSCAPE) && defined(TRUE_PBR))
 	float4 TintColor : packoffset(c1);
-	float4 EnvmapData : packoffset(c2);  // fEnvmapScale in x, 1 or 0 in y depending of if has envmask
+	float4 EnvmapData : packoffset(c2);  // Envmap scale/mask, or PBR ice snow UV scale/normal strength
 	float4 ParallaxOccData : packoffset(c3);
 	float4 SpecularColor : packoffset(c4);  // Shininess in w, color in xyz
 	float4 SparkleParams : packoffset(c5);
@@ -538,7 +570,7 @@ cbuffer PerMaterial : register(b1)
 	float4 LandscapeTexture5GlintParameters : packoffset(c5);
 	float4 LandscapeTexture6GlintParameters : packoffset(c6);
 #	endif
-	float4 LightingEffectParams : packoffset(c7);  // PBR balance, front/back specular weights, back roughness scale. Otherwise rolloff in x, rim power in y.
+	float4 LightingEffectParams : packoffset(c7);  // PBR balance or ice scattering coefficient per game unit in x, front/back specular weights, back roughness scale. Otherwise rolloff in x, rim power in y.
 	float4 IBLParams : packoffset(c8);
 
 #	if !defined(TRUE_PBR)
@@ -561,13 +593,12 @@ cbuffer PerMaterial : register(b1)
 
 	uint PBRFlags : packoffset(c15.x);
 	float3 PBRParams1 : packoffset(c15.y);  // roughness scale, displacement scale, specular level
-	float4 PBRParams2 : packoffset(c16);    // subsurface color, subsurface opacity
+	float4 PBRParams2 : packoffset(c16);    // subsurface color, subsurface opacity. Ice absorption coefficient per game unit in xyz, transmission weight in w
 
 	float3 MaterialObjectRGBScale : packoffset(c17);  // RGB multipliers for material objects
 
 #	if defined(TRUE_PBR) && !defined(LANDSCAPE)
-	float4 IceParams1 : packoffset(c18);  // absorption coefficient per game unit in xyz, transmission weight in w
-	float IceParams2 : packoffset(c19);   // depth below the surface in game units
+	float IceParams : packoffset(c17.w);  // ice depth below the surface in game units
 #	endif
 };
 
@@ -840,6 +871,7 @@ float GetSnowParameterY(float texProjTmp, float alpha)
 
 #	if defined(TRUE_PBR)
 #		include "Common/PBR.hlsli"
+#		include "TruePBR/IceVolume.hlsli"
 #	endif
 
 #	if defined(LANDSCAPE) && defined(LANDSCAPE_SEAMS)
@@ -984,8 +1016,94 @@ bool UseSkylightingShadowVisibility()
 
 #	include "Common/LightingEval.hlsli"
 
+#	if defined(TRUE_PBR_ICE) && defined(DEFERRED)
+Texture2D<float> IceJoinDepthTexture : register(t24);
+
+float GetIceJoinDepth(float2 uv)
+{
+	return Permutation::IceHeightBounds.z > 0.5f ? IceJoinDepthTexture.Load(SharedData::ConvertUVToSampleCoord(uv)) : SharedData::GetDepth(uv);
+}
+
+// Reconstruct a shared geometric normal only at nearby depth-continuous creases.
+// This softens the lighting join between overlapping ice meshes without moving
+// their silhouettes or filtering the authored surface-normal texture.
+float3 FilterIceJoinNormal(float3 position, float2 uv, float3 meshNormal)
+{
+	float footprint = max(length(ddx(position)), length(ddy(position)));
+	// The shared scene depth is R16_UNORM. Use a baseline wider than its
+	// quantization error; adjacent-pixel differences otherwise create bands.
+	float rawDepth = GetIceJoinDepth(uv);
+	float centerDepth = SharedData::GetScreenDepth(rawDepth);
+	float4 center = mul(FrameBuffer::CameraViewProjInverse, float4(uv * float2(2, -2) + float2(-1, 1), rawDepth, 1));
+	if (!all(isfinite(center)) || abs(center.w) <= EPSILON_DIVISION)
+		return meshNormal;
+	float3 scenePosition = center.xyz / center.w;
+	float depthStep = Permutation::IceHeightBounds.z > 0.5f ? max(rawDepth, 1e-6f) * 1.1920929e-7f : 1.0f / 65535.0f;
+	float depthError = abs(SharedData::GetScreenDepth(min(rawDepth + depthStep, 1.0f)) - centerDepth);
+	float pixelStep = max(1.0f, ceil(8.0f * depthError / max(footprint, EPSILON_DIVISION)));
+	float sampleSpan = pixelStep * footprint;
+	if (!isfinite(sampleSpan) || sampleSpan > 0.5f / GAME_UNIT_TO_M)
+		return meshNormal;
+	float radius = min(max(3.0f * sampleSpan, 0.05f / GAME_UNIT_TO_M), 0.5f / GAME_UNIT_TO_M);
+	float viewDepth = FrameBuffer::WorldToView(position).z;
+	if (abs(centerDepth - viewDepth) > radius)
+		return meshNormal;
+	float2 pixelSize = pixelStep * SharedData::BufferDim.zw * FrameBuffer::DynamicResolutionParams2.xy;
+	float3 neighbours[4];
+	static const float2 offsets[4] = { float2(-1, 0), float2(1, 0), float2(0, -1), float2(0, 1) };
+	[unroll] for (uint i = 0; i < 4; i++)
+	{
+		float2 sampleUV = uv + offsets[i] * pixelSize;
+		if (FrameBuffer::IsOutsideFrame(sampleUV))
+			return meshNormal;
+		float depth = GetIceJoinDepth(sampleUV);
+		float4 p = mul(FrameBuffer::CameraViewProjInverse, float4(sampleUV * float2(2, -2) + float2(-1, 1), depth, 1));
+		if (!isfinite(depth) || !all(isfinite(p)) || depth >= 1.0f || abs(p.w) <= EPSILON_DIVISION)
+			return meshNormal;
+		neighbours[i] = p.xyz / p.w - scenePosition;
+		if (dot(neighbours[i], neighbours[i]) > radius * radius)
+			return meshNormal;
+	}
+	float3 a = cross(neighbours[0], neighbours[2]);
+	float3 b = cross(neighbours[3], neighbours[1]);
+	if (min(dot(a, a), dot(b, b)) <= 1e-8f)
+		return meshNormal;
+	a = normalize(a);
+	b = normalize(b);
+	if (dot(a, meshNormal) < 0)
+		a = -a;
+	if (dot(b, meshNormal) < 0)
+		b = -b;
+	float3 average = a + b;
+	if (dot(average, average) <= 1e-8f)
+		return meshNormal;
+	float crease = smoothstep(0.05f, 0.35f, 1.0f - saturate(dot(a, b)));
+	return normalize(lerp(meshNormal, normalize(average), 0.65f * crease));
+}
+
+float3 RotateIceJoinNormal(float3 normal, float3 from, float3 to)
+{
+	float3 axis = cross(from, to);
+	return normalize(normal + cross(axis, normal) + cross(axis, cross(axis, normal)) / max(1.0f + dot(from, to), EPSILON_DIVISION));
+}
+#	endif
+
 PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 {
+#	if defined(PROJECTED_UV)
+	float4 projectedUVParams = ProjectedUVParams;
+	float4 projectedUVParams2 = ProjectedUVParams2;
+	float4 projectedUVParams3 = ProjectedUVParams3;
+#		if defined(TRUE_PBR)
+	if ((PBRFlags & PBR::Flags::IceSnow) != 0) {
+		// c2 is unused by the PBR ice material. Keep snow projection in PerMaterial
+		// rather than remapping/discarding the engine's complete PerGeometry buffer.
+		projectedUVParams2 = 1.0f;
+		projectedUVParams3 = float4(EnvmapData.w > 0.5f ? 1.0f : EnvmapData.x / max(projectedUVParams.z, EPSILON_DIVISION), 1, 0, 1);
+	}
+#		endif
+#	endif
+
 	PS_OUTPUT psout;
 
 	float3 viewPosition = mul(FrameBuffer::CameraView, float4(input.WorldPosition.xyz, 1)).xyz;
@@ -1242,7 +1360,6 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	float3 entryNormalTS = 0;
 	float eta = 1;
 	float3 refractedViewDirection = viewDirection;
-	float3 iceViewDirection = viewDirection;
 	float4 sampledCoatColor = PBRParams2;
 	float3 complexSpecular = 1.0;  // Declare complexSpecular at a higher scope so it's available throughout the shader (NEEDED FOR STOCH. FIX)
 
@@ -1332,16 +1449,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		else
 		{
 			displacementParams.HeightScale *= PBRParams1.y;
-			[branch] if ((PBRFlags & PBR::Flags::Ice) != 0)
-			{
-				// The march follows the view ray refracted into the ice
-				float3 iceEntryNormal = normalize(mul(tbn, TransformNormal(TexNormalSampler.Sample(SampNormalSampler, uvOriginal).xyz)));
-				iceViewDirection = -refract(-viewDirection, iceEntryNormal, 1.0f / PBR::Constants::IceIOR);
-			}
 		}
 		mipLevel = ExtendedMaterials::GetMipLevel(uv, TexParallaxSampler);
-		float3 parallaxViewDirection = (PBRFlags & PBR::Flags::Ice) != 0 ? iceViewDirection : refractedViewDirection;
-		uv = ExtendedMaterials::GetParallaxCoords(viewPosition.z, uv, mipLevel, parallaxViewDirection, tbnTr, screenNoise, TexParallaxSampler, SampParallaxSampler, 0, displacementParams, applyMeshTV, meshOffset, pixelOffset);
+		uv = ExtendedMaterials::GetParallaxCoords(viewPosition.z, uv, mipLevel, refractedViewDirection, tbnTr, screenNoise, TexParallaxSampler, SampParallaxSampler, 0, displacementParams, applyMeshTV, meshOffset, pixelOffset);
 		if (SharedData::extendedMaterialSettings.EnableShadows && parallaxShadowQuality > 0.0) {
 			MESH_TV_HEIGHT(sh0, TexParallaxSampler, SampParallaxSampler, uv, mipLevel, 0);
 		}
@@ -1356,12 +1466,19 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif  // EMAT
 
 #	if defined(TRUE_PBR)
-	// Ice below the parallax hit, in game units. Without parallax the full depth is used.
+	// Bulk thickness is independent of surface relief. Baked geometry takes precedence over a tiled thickness map.
 	float iceDepth = 0;
 #		if !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
 	[branch] if ((PBRFlags & PBR::Flags::Ice) != 0)
 	{
-		iceDepth = (1.0f - saturate(pixelOffset)) * IceParams2;
+		bool hasBakedIceDepth = (Permutation::ExtraFeatureDescriptor & Permutation::ExtraFeatureFlags::IceVertexThickness) != 0 &&
+		                        isfinite(input.IceDepth) && input.IceDepth > 0.0f;
+		iceDepth = hasBakedIceDepth ? input.IceDepth : IceParams;
+		[branch] if (!hasBakedIceDepth && (PBRFlags & PBR::Flags::HasFeatureTexture0) != 0)
+		{
+			float iceThickness = TexRimSoftLightWorldMapOverlaySampler.Sample(SampRimSoftLightWorldMapOverlaySampler, uvOriginal).w;
+			iceDepth *= iceThickness;
+		}
 	}
 #		endif
 #	endif
@@ -1381,7 +1498,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	float2 diffuseUv = uv;
 
 #	if defined(SPARKLE)
-	diffuseUv = ProjectedUVParams2.yy * input.TexCoord0.zw;
+	diffuseUv = projectedUVParams2.yy * input.TexCoord0.zw;
 #	endif  // SPARKLE
 
 #	if defined(LANDSCAPE)
@@ -1479,7 +1596,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif      // LANDSCAPE
 
 #	if defined(SPARKLE)
-	diffuseUv = ProjectedUVParams2.yy * (input.TexCoord0.zw + (uv - uvOriginal));
+	diffuseUv = projectedUVParams2.yy * (input.TexCoord0.zw + (uv - uvOriginal));
 #	else
 	diffuseUv = uv;
 #	endif  // SPARKLE
@@ -1553,9 +1670,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	rawRMAOS *= float4(PBRParams1.x, 1, 1, PBRParams1.z);
 	if ((PBRFlags & PBR::Flags::Glint) != 0) {
 		glintParameters = MultiLayerParallaxData;
+	} else if ((PBRFlags & PBR::Flags::IceSnow) != 0) {
+		// A projected snow glint permutation must leave uncovered ice without glints.
+		glintParameters = float4(1.0f, PBR::Constants::MaxGlintDensity, 0.015f, 2.0f);
 	}
-	// Detail seen through deep or frosted ice softens
-	float baseColorMipBias = SharedData::MipBias + log2(1.0f + iceDepth * saturate(rawRMAOS.x) * PBR::Constants::IceDepthBlur);
+	float baseColorMipBias = SharedData::MipBias;
 #		else
 	float baseColorMipBias = SharedData::MipBias;
 #		endif
@@ -1795,7 +1914,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		endif
 
 #		if defined(SPARKLE)
-	float3 projectedNormal = normalize(mul(tbn, float3(ProjectedUVParams2.xx * normal.xy, normal.z)));
+	float3 projectedNormal = normalize(mul(tbn, float3(projectedUVParams2.xx * normal.xy, normal.z)));
 #		endif  // SPARKLE
 #	endif      // defined (MODELSPACENORMALS) && !defined (SKINNED)
 
@@ -1861,21 +1980,48 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 
 	float projectedMaterialWeight = 0;
+	float3 iceSnowTransmittance = 0;
+	float iceSnowF0 = 0;
+	float3 projectedSurfaceNormal = worldNormal;
+#	if defined(TRUE_PBR)
+#		if !defined(LANDSCAPE) && !defined(LODLANDSCAPE) && (defined(SKINNED) || !defined(MODELSPACENORMALS))
+	if (PBR::IsIceMaterial(PBRFlags)) {
+		// Snow accumulation follows mesh slope, not distance-dependent normal-map mips.
+		if ((PBRFlags & PBR::Flags::IceSnow) != 0)
+			projectedSurfaceNormal = normalize(tbnTr[2]);
+		// Preserve visible surface relief when transmitted light dominates the material.
+		float3 iceReliefNormal = mul(tbnTr, worldNormal);
+		iceReliefNormal.xy *= 1.5f;
+		normal.xyz = normalize(iceReliefNormal);
+		worldNormal = normalize(mul(normal.xyz, tbnTr));
+	}
+#		endif
+	// The snow coating's normal must not steer refraction inside the underlying ice.
+	float3 iceSurfaceNormal = worldNormal;
+	float3 iceTransmissionNormal = worldNormal;
+	float iceSurfaceRoughness = clamp(rawRMAOS.x, PBR::Constants::MinRoughness, PBR::Constants::MaxRoughness);
+#	endif
 
 	float projWeight = 0;
 
 #	if defined(PROJECTED_UV)
+	bool iceSnowTextureBlend = false;
+#		if defined(TRUE_PBR)
+	iceSnowTextureBlend = (PBRFlags & PBR::Flags::IceSnow) != 0 && EnvmapData.w > 0.5f;
+#		endif
 	float3 projWorldPos = input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz;
 	float3 triFaceNormal = normalize(-cross(ddx(input.WorldPosition.xyz), ddy(input.WorldPosition.xyz)));
 	float3 triWeights = Triplanar::GetWeights(tbnTr[2], triFaceNormal);
-	float projNoise = Triplanar::Sample(TexCharacterLightProjNoiseSampler, SampCharacterLightProjNoiseSampler, projWorldPos, triWeights, ProjectedUVParams.z).x;
-	float3 texProj = normalize(input.TexProj);
 #		if defined(TREE_ANIM) || defined(LODOBJECTSHD)
 	float vertexAlpha = 1;
 #		else
 	float vertexAlpha = input.Color.w;
 #		endif  // defined (TREE_ANIM) || defined (LODOBJECTSHD)
-	projWeight = -ProjectedUVParams.x * projNoise + (dot(worldNormal.xyz, texProj) * vertexAlpha - ProjectedUVParams.w);
+	if (!iceSnowTextureBlend) {
+		float projNoise = Triplanar::Sample(TexCharacterLightProjNoiseSampler, SampCharacterLightProjNoiseSampler, projWorldPos, triWeights, projectedUVParams.z).x;
+		float3 texProj = normalize(input.TexProj);
+		projWeight = -projectedUVParams.x * projNoise + (dot(projectedSurfaceNormal, texProj) * vertexAlpha - projectedUVParams.w);
+	}
 #		if defined(LODOBJECTSHD)
 	projWeight += (-0.5 + input.Color.w) * 2.5;
 #		endif  // LODOBJECTSHD
@@ -1883,28 +2029,72 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	if (projWeight < 0)
 		discard;
 
-	sampledBaseColor = Triplanar::SampleStochasticBias(TexColorSampler, SampColorSampler, projWorldPos, triWeights, ProjectedUVParams2.y, SharedData::MipBias, screenNoise);
+	sampledBaseColor = Triplanar::SampleStochasticBias(TexColorSampler, SampColorSampler, projWorldPos, triWeights, projectedUVParams2.y, SharedData::MipBias, screenNoise);
 	baseColor = Permutation::BaseTextureIsWorking ? sampledBaseColor : ColorManagement::DiffuseToWorking(sampledBaseColor, PBRTextures);
 	baseColor.rgb = Color::Albedo(baseColor.rgb);
 	worldNormal.xyz = projectedNormal;
 #		elif !defined(FACEGEN) && !defined(MULTI_LAYER_PARALLAX) && !defined(PARALLAX) && !defined(SPARKLE)
-	if (ProjectedUVParams3.w > 0.5) {
-		float diffuseNormalScale = ProjectedUVParams3.x * ProjectedUVParams.z;
-		float3 projNormal = TransformNormal(Triplanar::SampleStochastic(TexProjNormalSampler, SampProjNormalSampler, projWorldPos, triWeights, diffuseNormalScale, screenNoise).xyz);
-		float detailNormalScale = ProjectedUVParams3.y * ProjectedUVParams.z;
-		float3 projDetailNormal = Triplanar::SampleStochastic(TexProjDetail, SampProjDetailSampler, projWorldPos, triWeights, detailNormalScale, screenNoise).xyz;
-		float3 finalProjNormal = normalize(TransformNormal(projDetailNormal) * float3(1, 1, projNormal.z) + float3(projNormal.xy, 0));
-		float3 projBaseColor = ColorManagement::DiffuseToWorking(Triplanar::SampleStochastic(TexProjDiffuseSampler, SampProjDiffuseSampler, projWorldPos, triWeights, diffuseNormalScale, screenNoise).xyz, PBRTextures);
+	if (projectedUVParams3.w > 0.5) {
+		float diffuseNormalScale = projectedUVParams3.x * projectedUVParams.z;
+		float3 finalProjNormal;
+		float3 projBaseColor;
 #			if defined(TRUE_PBR)
-		projBaseColor *= Color::LinearSRGBToWorking(ProjectedUVParams2.xyz);
+		if (iceSnowTextureBlend) {
+			// Both materials follow the mesh UVs; the NIF control mixes textures,
+			// independently of directional snow coverage and its projection noise.
+			finalProjNormal = TransformNormal(TexProjNormalSampler.SampleBias(SampNormalSampler, uv, SharedData::MipBias).xyz);
+			projBaseColor = ColorManagement::DiffuseToWorking(TexProjDiffuseSampler.SampleBias(SampColorSampler, uv, SharedData::MipBias).xyz, PBRTextures);
+		} else
+#			endif
+		{
+			float3 projNormal = TransformNormal(Triplanar::SampleStochastic(TexProjNormalSampler, SampProjNormalSampler, projWorldPos, triWeights, diffuseNormalScale, screenNoise).xyz);
+			float detailNormalScale = projectedUVParams3.y * projectedUVParams.z;
+			float3 projDetailNormal = Triplanar::SampleStochastic(TexProjDetail, SampProjDetailSampler, projWorldPos, triWeights, detailNormalScale, screenNoise).xyz;
+			finalProjNormal = normalize(TransformNormal(projDetailNormal) * float3(1, 1, projNormal.z) + float3(projNormal.xy, 0));
+#			if defined(TRUE_PBR)
+			if ((PBRFlags & PBR::Flags::IceSnow) != 0)
+				finalProjNormal = normalize(float3(projNormal.xy * EnvmapData.y, projNormal.z));
+#			endif
+			projBaseColor = ColorManagement::DiffuseToWorking(Triplanar::SampleStochastic(TexProjDiffuseSampler, SampProjDiffuseSampler, projWorldPos, triWeights, diffuseNormalScale, screenNoise).xyz, PBRTextures);
+		}
+#			if defined(TRUE_PBR)
+		projBaseColor *= Color::LinearSRGBToWorking(projectedUVParams2.xyz);
 #			else
-		projBaseColor *= ColorManagement::SRGBToWorking(ProjectedUVParams2.xyz);
+		projBaseColor *= ColorManagement::SRGBToWorking(projectedUVParams2.xyz);
 #			endif
 		projectedMaterialWeight = smoothstep(0, 1, 5 * (0.1 + projWeight));
 #			if defined(TRUE_PBR)
+		if (iceSnowTextureBlend) {
+			projectedMaterialWeight = saturate(EnvmapData.z);
+			if ((PBRFlags & PBR::Flags::HasFeatureTexture1) != 0)
+				projectedMaterialWeight *= saturate(TexBackLightSampler.SampleBias(SampBackLightSampler, uvOriginal, SharedData::MipBias).a);
+		}
+#			endif
+#			if defined(TRUE_PBR)
 		projBaseColor = max(0, projBaseColor.xyz * MaterialObjectRGBScale);
-		rawRMAOS.xyw = lerp(rawRMAOS.xyw, float3(ParallaxOccData.x, 0, ParallaxOccData.y), projectedMaterialWeight);
+		if ((PBRFlags & PBR::Flags::IceSnow) != 0) {
+			projBaseColor = min(projBaseColor, 0.95f);
+			// Encode this ice snow layer just like the base PBR texture.
+			projBaseColor = Color::Albedo(projBaseColor);
+			iceSnowTransmittance = PBR::IceSnow::ExitTransmittance(Color::PBRMaterialToLinear(projBaseColor));
+		}
+		float4 projectedRMAOS = float4(ParallaxOccData.x, 0, 1, ParallaxOccData.y);
+		if ((PBRFlags & PBR::Flags::IceSnowRMAOS) != 0) {
+			if (iceSnowTextureBlend)
+				projectedRMAOS = TexProjDetail.SampleBias(SampRMAOSSampler, uv, SharedData::MipBias);
+			else
+				projectedRMAOS = Triplanar::SampleStochastic(TexProjDetail, SampProjDetailSampler, projWorldPos, triWeights, diffuseNormalScale, screenNoise);
+			projectedRMAOS.x *= ParallaxOccData.x;
+			projectedRMAOS.w *= ParallaxOccData.y;
+			projectedRMAOS.y = 0;  // Snow is a dielectric; ice uses this channel for bubbles.
+		}
+		iceSnowF0 = projectedRMAOS.w;
+		rawRMAOS.xyw = lerp(rawRMAOS.xyw, projectedRMAOS.xyw, projectedMaterialWeight);
+		if ((PBRFlags & PBR::Flags::IceSnow) != 0)
+			rawRMAOS.z = lerp(rawRMAOS.z, projectedRMAOS.z, projectedMaterialWeight);
 		float4 projectedGlintParameters = 0;
+		if ((PBRFlags & PBR::Flags::IceSnow) != 0)
+			projectedGlintParameters = float4(1.0f, PBR::Constants::MaxGlintDensity, 0.015f, 2.0f);
 		if ((PBRFlags & PBR::Flags::ProjectedGlint) != 0) {
 			projectedGlintParameters = SparkleParams;
 		}
@@ -1913,8 +2103,30 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #			if defined(LOD_BLENDING) && (defined(LODOBJECTS) || defined(LODOBJECTSHD))
 		projBaseColor.xyz = pow(abs(projBaseColor.xyz), SharedData::lodBlendingSettings.LODObjectSnowGamma) * SharedData::lodBlendingSettings.LODObjectSnowBrightness;
 #			endif  // LOD_BLENDING
-		normal.xyz = lerp(normal.xyz, finalProjNormal, projectedMaterialWeight);
-		baseColor.xyz = lerp(baseColor.xyz, projBaseColor, projectedMaterialWeight);
+#			if defined(TRUE_PBR)
+		if ((PBRFlags & PBR::Flags::IceSnow) != 0) {
+			normal.xyz = normalize(lerp(normal.xyz, finalProjNormal, projectedMaterialWeight));
+			worldNormal.xyz = normalize(mul(normal.xyz, tbnTr));
+		} else
+#			endif
+			normal.xyz = lerp(normal.xyz, finalProjNormal, projectedMaterialWeight);
+#			if defined(TRUE_PBR)
+		if (iceSnowTextureBlend) {
+			// Mix reflectance directly, retaining glacier texture detail at partial
+			// weights even when the underlying ice is fully transmitting.
+			baseColor.xyz = Color::LinearToPBRMaterial(lerp(Color::PBRMaterialToLinear(baseColor.xyz), Color::PBRMaterialToLinear(projBaseColor), projectedMaterialWeight));
+			iceSnowTransmittance = PBR::IceSnow::ExitTransmittance(Color::PBRMaterialToLinear(baseColor.xyz));
+		} else if ((PBRFlags & PBR::Flags::IceSnow) != 0 && projectedMaterialWeight > 0.0f) {
+			// Blend the opaque snow and the uncovered ice volume by area. Multiplying
+			// a colour lerp by coverage again would square the snow mask and darken edges.
+			float iceOpaqueWeight = 1.0f - saturate(PBRParams2.w);
+			float opaqueWeight = lerp(iceOpaqueWeight, 1.0f, projectedMaterialWeight);
+			float3 opaqueColor = (1.0f - projectedMaterialWeight) * iceOpaqueWeight * Color::PBRMaterialToLinear(baseColor.xyz) +
+			                     projectedMaterialWeight * Color::PBRMaterialToLinear(projBaseColor);
+			baseColor.xyz = Color::LinearToPBRMaterial(opaqueColor / max(opaqueWeight, EPSILON_DIVISION));
+		} else
+#			endif
+			baseColor.xyz = lerp(baseColor.xyz, projBaseColor, projectedMaterialWeight);
 
 #			if defined(SNOW)
 		useSnowDecalSpecular = true;
@@ -1922,9 +2134,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	} else {
 		if (projWeight > 0) {
 #			if defined(TRUE_PBR)
-			baseColor.xyz = Color::Albedo(Color::LinearSRGBToWorking(ProjectedUVParams2.xyz));
+			baseColor.xyz = Color::Albedo(Color::LinearSRGBToWorking(projectedUVParams2.xyz));
 #			else
-			baseColor.xyz = ColorManagement::SRGBToWorking(ProjectedUVParams2.xyz);
+			baseColor.xyz = ColorManagement::SRGBToWorking(projectedUVParams2.xyz);
 #			endif
 #			if defined(SNOW)
 			useSnowDecalSpecular = true;
@@ -1946,6 +2158,15 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	float3 vertexNormal = worldNormal;
 #	endif
 
+#	if defined(TRUE_PBR_ICE) && defined(DEFERRED) && !defined(LANDSCAPE) && !defined(LODLANDSCAPE) && !defined(MODELSPACENORMALS)
+	if (PBR::IsIceMaterial(PBRFlags) && !inReflection) {
+		float3 meshNormal = normalize(tbnTr[2]);
+		float3 joinedNormal = FilterIceJoinNormal(input.WorldPosition.xyz, screenUV, meshNormal);
+		worldNormal = RotateIceJoinNormal(worldNormal, meshNormal, joinedNormal);
+		iceSurfaceNormal = RotateIceJoinNormal(iceSurfaceNormal, meshNormal, joinedNormal);
+		normal.xyz = normalize(mul(tbnTr, worldNormal));
+	}
+#	endif
 	float3 screenSpaceNormal = normalize(FrameBuffer::WorldToView(worldNormal, false));
 #	if defined(TRUE_PBR)
 	// Lighting uses the face-oriented normal. Deferred reflections need it facing the camera.
@@ -1984,6 +2205,11 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	if (foliageNormals)
 		material.Roughness = PBR::FilterFoliageRoughness(material.Roughness, ddx(worldNormal), ddy(worldNormal));
 	material.Metallic = saturate(rawRMAOS.y);
+#		if !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
+	// Ice reads bubble density from the metallic channel
+	if ((PBRFlags & PBR::Flags::Ice) != 0)
+		material.Metallic = 0;
+#		endif
 	material.AO = rawRMAOS.z;
 
 	// Apply vertex color to base color so PBR metals use it. On LANDSCAPE,
@@ -2064,14 +2290,93 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	}
 	else if ((PBRFlags & PBR::Flags::Ice) != 0)
 	{
-		material.F0 = PBR::Constants::IceF0;
-		material.IceAbsorption = IceParams1.xyz;
-		material.IceTransmissionWeight = IceParams1.w;
+		// Keep the glacier interface at its physical IOR while retaining the
+		// snow material's authored specular map/scale at the snow endpoint.
+		material.F0 = lerp(PBR::Constants::IceF0, iceSnowF0, projectedMaterialWeight);
+		material.IceAbsorption = PBRParams2.xyz;
+		material.IceTransmissionWeight = PBRParams2.w;
+		// Snow replaces its covered fraction of the ice, rather than adding an opaque
+		// colour on top of an unchanged transmitting volume. Mask zero is plain ice.
+		if ((PBRFlags & PBR::Flags::IceSnow) != 0) {
+			// Covered ice illuminates the snow from within. Its visible surface remains
+			// opaque; the covered clear beam is redistributed into diffuse snow light.
+			material.IceSnowTransmission = material.IceTransmissionWeight * projectedMaterialWeight * iceSnowTransmittance;
+			material.IceSnowFrontScattering = material.IceSnowTransmission * iceSnowTransmittance;
+			material.IceTransmissionWeight *= 1.0f - projectedMaterialWeight;
+		}
 		material.IceDepth = iceDepth;
-		float iceNdotV = saturate(abs(dot(worldNormal, viewDirection)));
-		material.IceEnergyCompensation = PBR::IceEnergyCompensation(material.Roughness, iceNdotV);
-		material.IceViewTransmittance = PBR::IceInterfaceTransmittance(material.Roughness, iceNdotV, material.IceEnergyCompensation.x) *
-		                                PBR::IceAbsorption(material.IceAbsorption, PBR::IcePathLength(material.IceDepth, iceNdotV));
+		material.IceHeightAttenuation = PBR::IceHeightAttenuation(material.IceDepth);
+		// With baked depth, the authored thickness mask describes optical occupancy, not mesh geometry.
+		float iceOpticalDensity = 1.0f;
+		[branch] if ((Permutation::ExtraFeatureDescriptor & Permutation::ExtraFeatureFlags::IceVertexThickness) != 0 &&
+					 isfinite(input.IceDepth) && input.IceDepth > 0.0f && (PBRFlags & PBR::Flags::HasFeatureTexture0) != 0)
+			iceOpticalDensity = saturate(TexRimSoftLightWorldMapOverlaySampler.Sample(SampRimSoftLightWorldMapOverlaySampler, uvOriginal).w);
+		material.IceAbsorption *= iceOpticalDensity;
+
+		// The entry interface keeps the full ice normal even at full transmission.
+		// Only the bulk path cosine is smoothed to avoid long thickness streaks.
+		float3 iceVolumeNormal = PBR::GetThinSurfaceNormal(normalize(lerp(normalize(tbnTr[2]), iceSurfaceNormal, 0.35f)), viewDirection);
+		iceTransmissionNormal = PBR::GetThinSurfaceNormal(iceSurfaceNormal, viewDirection);
+		material.IceRefractedView = refract(-viewDirection, iceTransmissionNormal, 1.0f / PBR::Constants::IceIOR);
+		float iceNdotV = saturate(dot(iceVolumeNormal, viewDirection));
+		material.IceViewCosine = PBR::IceRefractedCosine(iceNdotV);
+		float3 iceDistortion;
+		float iceRoughening;
+		float iceClouds = PBR::IceVolume::CloudDensity(input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz,
+			material.IceRefractedView, material.IceDepth / material.IceViewCosine, material.IceDepth, LightingEffectParams.x * iceOpticalDensity,
+			iceDistortion, iceRoughening);
+		float2 iceDistortionTS = mul(tbnTr, iceDistortion).xy;
+		float3 iceRefractedViewTS = mul(tbnTr, material.IceRefractedView);
+		float iceVisualDepth = PBR::Constants::IceBubbleDepth * min(material.IceDepth / max(IceParams, EPSILON_DIVISION), 8.0f);
+		float2 iceBubbleShift = iceRefractedViewTS.xy / max(-iceRefractedViewTS.z, 0.1f) * iceVisualDepth;
+		// Refraction changes sample position, not the footprint of the authored cracks.
+		float2 iceUvDx = ddx(uvOriginal) * exp2(SharedData::MipBias);
+		float2 iceUvDy = ddy(uvOriginal) * exp2(SharedData::MipBias);
+		float iceFissureMip = TexRMAOSSampler.CalculateLevelOfDetail(SampRMAOSSampler, uvOriginal) + SharedData::MipBias;
+		// March the fissures front to back as a volume, unlike the parallax search for a heightfield's first hit:
+		// near cracks hide deeper ones, and jittered depths resolve under TAA instead of showing fixed layers.
+		// Keep the same integration at every camera distance to avoid a material change at a sampling cutoff.
+		// Each step's opacity keeps a uniform fissure field at its own strength, as the strongest of the former fixed planes did,
+		// whatever the step count. Stacking partial fissures instead would cloud thin ice and shorten the visible depth.
+		static const uint iceBubbleSteps = 6;
+		float iceBubbles = 0.0f;
+		float iceBubbleVisibility = 1.0f;
+		[loop] for (uint iceBubbleStep = 0; iceBubbleStep < iceBubbleSteps && iceBubbleVisibility > 0.05f; iceBubbleStep++)
+		{
+			float layerDepth = (iceBubbleStep + screenNoise) / iceBubbleSteps;
+			float2 iceBubbleUV = uvOriginal + iceBubbleShift * layerDepth + iceDistortionTS * (iceVisualDepth * layerDepth * layerDepth);
+			// Deeper cloudy layers soften; nearby cracks and clear pockets retain detail.
+			float layerFootprint = 1.0f + 6.0f * iceRoughening * layerDepth * layerDepth;
+			float fissures = TexRMAOSSampler.SampleGrad(SampRMAOSSampler, iceBubbleUV, iceUvDx * layerFootprint, iceUvDy * layerFootprint).y;
+			float coverage = PBR::IceVolume::FissureCoverage(fissures, iceFissureMip + log2(layerFootprint));
+			float opacity = 1.0f - exp2(log2(max(1.0f - coverage, 1e-6f)) / iceBubbleSteps);
+			iceBubbles += iceBubbleVisibility * opacity * lerp(1.0f, 0.65f, layerDepth);
+			iceBubbleVisibility *= 1.0f - opacity;
+		}
+		// Cloudy pockets provide bulk structure; the stretched surface map adds fissures.
+		// Clear pockets retain very little scattering so the transmitted lobe stays clear.
+		float iceScattering = LightingEffectParams.x * iceOpticalDensity * PBR::IceVolume::ScatteringDensity(iceClouds, iceBubbles, material.IceDepth);
+
+		// Delta-Eddington: light in the forward peak of the scattering keeps its path, only the rest scatters or attenuates [Joseph et al. 1976].
+		// The peak blurs what is seen through the ice.
+		material.IceScattering = (1.0f - PBR::Constants::IceForwardPeak) * iceScattering;
+		material.IceExtinction = material.IceAbsorption + material.IceScattering;
+		// Light-independent slab terms, shared by every light and the ambient
+		material.IceScatteringAlbedo = material.IceScattering / max(material.IceExtinction, 1e-6f);
+		material.IceMultipleScatteringTail = PBR::IceMultipleScatteringTail(material.IceExtinction, material.IceScatteringAlbedo, material.IceDepth);
+		material.IceCloudCover = iceClouds;
+		material.IceCloudExtinction = (1.0f - PBR::Constants::IceForwardPeak) * LightingEffectParams.x * iceOpticalDensity * PBR::IceVolume::CloudScattering(material.IceDepth);
+		float filteredIceRoughness = PBR::IceVolume::FilterInterfaceRoughness(material.Roughness, ddx(iceSurfaceNormal), ddy(iceSurfaceNormal));
+		material.Roughness = lerp(filteredIceRoughness, material.Roughness, projectedMaterialWeight);
+		// Screen-space reflection AA and the snow surface must not steer the
+		// clear ice transmission peak differently as texture mips change.
+		material.IceTransmissionRoughness = PBR::IceTransmissionRoughness(iceSurfaceRoughness, PBR::Constants::IceForwardPeak * iceScattering, material.IceDepth / material.IceViewCosine);
+		float iceInterfaceNdotV = saturate(dot(iceTransmissionNormal, viewDirection));
+		material.IceEnergyCompensation = PBR::IceEnergyCompensation(material.Roughness, iceInterfaceNdotV);
+		material.IceViewInterface = PBR::IceInterfaceTransmittance(material.Roughness, iceInterfaceNdotV, material.IceEnergyCompensation.x);
+		// The view path attenuation is shared by all lights
+		material.IceViewAttenuation = PBR::IceAbsorption(material.IceExtinction, material.IceDepth / material.IceViewCosine);
+		material.IceViewTransmittance = material.IceViewInterface * material.IceViewAttenuation;
 	}
 
 	[branch] if ((PBRFlags & PBR::Flags::Fuzz) != 0)
@@ -2429,7 +2734,14 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	endif
 
 #	if defined(SCREEN_SPACE_SHADOWS) && defined(DEFERRED)
-	if (!SharedData::InInterior) {
+	// A visible depth surface cannot distinguish an ice volume from an opaque
+	// blocker. Its contact shadows suppress transmitted light at silhouettes.
+	// Ice retains the shadow-map/sun-path, terrain and cloud visibility above.
+	if (!SharedData::InInterior
+#		if defined(TRUE_PBR)
+		&& !PBR::IsIceMaterial(PBRFlags)
+#		endif
+	) {
 #		if defined(TRUE_PBR)
 		if (thinSurfaceNormals) {
 			float faceLightAngle = dot(thinSurfaceFaceNormal, DirLightDirection);
@@ -2495,6 +2807,21 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		dirDetailedShadow = PBR::GetFoliageShadowVisibility(dirDetailedShadow, material.Thickness);
 		dirSoftShadow = PBR::GetFoliageShadowVisibility(dirSoftShadow, material.Thickness);
 	}
+	// An opaque shadow map treats the ice volume itself as a blocker, leaving only the tops backlit.
+	// Back-lit ice instead takes the sun's path through the casters, measured from the shadow map's depth moments.
+	// Without them only the terrain/cloud occlusion already in the light color remains.
+	[branch] if (PBR::IsIceMaterial(PBRFlags) && dirLightAngle < 0.0)
+	{
+		dirSoftShadow = 1.0;
+#		if defined(VOLUMETRIC_SHADOWS)
+		if (inWorld && !inReflection && ShadowSampling::HasDirectionalShadows()) {
+			float sunPathWeight;
+			float sunPath = VolumetricShadows::GetVSMOccluderDistance(input.WorldPosition.xyz, sunPathWeight);
+			float slabPath = material.IceDepth / max(-dirLightAngle, 0.1f);
+			dirSoftShadow = lerp(1.0, PBR::IceVolume::SunPathTransmittance(sunPath, slabPath, material.IceExtinction), sunPathWeight);
+		}
+#		endif
+	}
 #	endif
 
 	float3 diffuseColor = 0.0.xxx;
@@ -2512,8 +2839,49 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	DirectLightingOutput dirLightOutput;
 #	if defined(TRUE_PBR)
 	dirLightContext = CreateDirectLightingContext(worldNormal.xyz, coatWorldNormal, vertexNormal.xyz, refractedViewDirection, viewDirection, refractedDirLightDirection, DirLightDirection, dirLightColor, dirDetailedShadow, dirSoftShadow);
-	if (thinSurfaceNormals)
+	if (thinSurfaceNormals || PBR::IsIceMaterial(PBRFlags))
 		dirLightContext.backTransmissionVisibility = PBR::GetThinSurfaceBackTransmissionVisibility(thinSurfaceFaceNormal, DirLightDirection);
+#		if !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
+	// Only the sun's ice scattering uses these, so a fully shadowed sun skips them
+	[branch] if (PBR::IsIceMaterial(PBRFlags) && any(dirLightColor > 0.0f))
+	{
+		float iceViewPath = material.IceDepth / material.IceViewCosine;
+		float iceSunCosine = max(abs(dirLightAngle), 0.1f);
+		// Clouds between a typical scattering depth and the sun shade the scattered sunlight
+		float iceScatterDistance = 0.5f * min(iceViewPath, 24.0f / GAME_UNIT_TO_M);
+		float iceScatterDepth = iceScatterDistance * material.IceViewCosine;
+		float iceScatterSunPath = (dirLightAngle >= 0.0 ? iceScatterDepth : max(material.IceDepth - iceScatterDepth, 0.0f)) / iceSunCosine;
+		dirLightContext.iceSunScatteringScale = PBR::IceVolume::SunCloudTransmittance(LinearSampler, input.WorldPosition.xyz + FrameBuffer::CameraPosAdjust.xyz + material.IceRefractedView * iceScatterDistance,
+			DirLightDirection.xyz, min(iceScatterSunPath, 8.0f / GAME_UNIT_TO_M), material.IceCloudCover, material.IceCloudExtinction, screenNoise);
+#			if defined(VOLUMETRIC_SHADOWS)
+		[branch] if (inWorld && !inReflection && ShadowSampling::HasDirectionalShadows())
+		{
+			// March the sun's single scattering along the refracted view, sampling the sun's path through the casters at each step.
+			// Steps follow the least extinguished channel's view attenuation, so every channel's correction stays at most 1.
+			float sampleExtinction = max(min(min(material.IceExtinction.x, material.IceExtinction.y), material.IceExtinction.z), 1e-3f / max(iceViewPath, EPSILON_DIVISION));
+			float viewOpacity = 1.0f - exp(-sampleExtinction * iceViewPath);
+			float4 iceSunSteps = -log(1.0f - (float4(0, 1, 2, 3) + screenNoise) * 0.25f * viewOpacity) / sampleExtinction;
+			float4 measuredPaths = VolumetricShadows::GetVSMOccluderDistances(input.WorldPosition.xyz, input.WorldPosition.xyz + material.IceRefractedView * iceViewPath,
+				iceSunSteps / max(iceViewPath, EPSILON_DIVISION), dirLightContext.iceSunPathWeight);
+			// Beyond the cascades the slab takes over entirely
+			[branch] if (dirLightContext.iceSunPathWeight > 0.0f)
+			{
+				[unroll] for (uint iceSunStep = 0; iceSunStep < 4; iceSunStep++)
+				{
+					float normalDepth = iceSunSteps[iceSunStep] * material.IceViewCosine;
+					float slabPath = (dirLightAngle >= 0.0 ? normalDepth : max(material.IceDepth - normalDepth, 0.0f)) / iceSunCosine;
+					// Samples outside the shadow cascade fall back to the slab's own path
+					float sunFade;
+					float sunPath = PBR::IceVolume::SunPathLength(measuredPaths[iceSunStep] < 0.0f ? slabPath : measuredPaths[iceSunStep], slabPath, sunFade);
+					// The sun's attenuation and the view's correction share one exponential
+					dirLightContext.iceSunPath += sunFade * exp(sampleExtinction * iceSunSteps[iceSunStep] - material.IceExtinction * (sunPath + iceSunSteps[iceSunStep]));
+				}
+				dirLightContext.iceSunPath *= viewOpacity / (4.0f * sampleExtinction);
+			}
+		}
+#			endif
+	}
+#		endif
 #	else
 	dirLightContext = CreateDirectLightingContext(worldNormal.xyz, vertexNormal.xyz, viewDirection, DirLightDirection, dirLightColor, dirDetailedShadow, dirSoftShadow);
 #		if defined(CS_HAIR_SHADING)
@@ -2580,7 +2948,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 			}
 #				endif
 			pointLightContext = CreateDirectLightingContext(worldNormal.xyz, coatWorldNormal, vertexNormal.xyz, refractedViewDirection, viewDirection, refractedLightDirection, normalizedLightDirection, lightColor, lightShadow, lightShadow);
-			if (thinSurfaceNormals)
+			if (thinSurfaceNormals || PBR::IsIceMaterial(PBRFlags))
 				pointLightContext.backTransmissionVisibility = PBR::GetThinSurfaceBackTransmissionVisibility(thinSurfaceFaceNormal, normalizedLightDirection);
 		}
 #			else
@@ -2704,7 +3072,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		float pointLightShadow = lightShadow * parallaxShadow;
 #			if defined(TRUE_PBR)
 		pointLightContext = CreateDirectLightingContext(worldNormal.xyz, coatWorldNormal, vertexNormal.xyz, refractedViewDirection, viewDirection, refractedLightDirection, normalizedLightDirection, lightColor, pointLightShadow, pointLightShadow);
-		if (thinSurfaceNormals)
+		if (thinSurfaceNormals || PBR::IsIceMaterial(PBRFlags))
 			pointLightContext.backTransmissionVisibility = PBR::GetThinSurfaceBackTransmissionVisibility(thinSurfaceFaceNormal, normalizedLightDirection);
 #			else
 		pointLightContext = CreateDirectLightingContext(worldNormal.xyz, vertexNormal.xyz, viewDirection, normalizedLightDirection, lightColor, pointLightShadow, pointLightShadow);
@@ -2950,7 +3318,7 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 			float3 ambientColor = Color::Ambient(max(0, mul(DirectionalAmbient, float4(transmissionNormal, 1.0))));
 			float3 transmittedAmbient;
 			float3 indirectTransmissionColor = GetThinSurfaceTransmissionLighting(ambientColor, transmissionWeight, transmissionNormal,
-				input.WorldPosition.xyz, vertexAO, isFoliage ? material.Thickness : 1.0f, transmittedAmbient
+				input.WorldPosition.xyz, vertexAO, PBR::IsIceMaterial(PBRFlags) ? 0.0f : (isFoliage ? material.Thickness : 1.0f), transmittedAmbient
 #		if defined(IBL)
 				,
 				SampColorSampler, SharedData::iblSettings.UseStaticIBL && !inWorld && !inReflection
@@ -2965,27 +3333,26 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 		}
 	}
 
-#		if defined(DEFERRED) || !defined(DYNAMIC_CUBEMAPS)
 	[branch] if (any(indirectLobeWeights.iceTransmission > 0.0f))
 	{
-		// Without a cubemap, the ambient along the transmission peak stands in for the scene behind the ice. IBL and skylighting apply as for thin surfaces.
-		float3 iceTransmissionDirection = PBR::GetIceTransmissionDirection(PBR::GetThinSurfaceNormal(worldNormal, viewDirection), viewDirection, material.Roughness);
+		// The ambient along the transmission peak stands in for the scene behind the ice. Unlike the camera's cubemap, it holds still as the view moves.
+		// Opaque probe visibility includes the ice itself. Its transmission is already accounted for by extinction.
+		float3 iceTransmissionDirection = PBR::GetIceTransmissionDirection(iceTransmissionNormal, viewDirection, material.IceTransmissionRoughness);
 		float3 iceAmbientColor = Color::Ambient(max(0, mul(DirectionalAmbient, float4(iceTransmissionDirection, 1.0))));
 		float3 iceTransmittedAmbient;
 		color.xyz += GetThinSurfaceTransmissionLighting(iceAmbientColor, indirectLobeWeights.iceTransmission, iceTransmissionDirection,
-			input.WorldPosition.xyz, vertexAO, 1.0f, iceTransmittedAmbient
-#			if defined(IBL)
+			input.WorldPosition.xyz, vertexAO, 0.0f, iceTransmittedAmbient
+#		if defined(IBL)
 			,
 			SampColorSampler, SharedData::iblSettings.UseStaticIBL && !inWorld && !inReflection
-#			endif
-#			if defined(SKYLIGHTING)
+#		endif
+#		if defined(SKYLIGHTING)
 			,
 			skylightingSH
-#			endif
+#		endif
 		);
 		transmittedAmbientColor += iceTransmittedAmbient;
 	}
-#		endif
 #	endif
 
 	color.xyz *= vertexColor;
@@ -3068,21 +3435,6 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #			endif
 #		else
 		color.xyz += indirectLobeWeights.specular * directionalAmbientColor;
-#		endif
-
-#		if defined(TRUE_PBR) && defined(DYNAMIC_CUBEMAPS)
-	[branch] if (any(indirectLobeWeights.iceTransmission > 0.0f))
-	{
-		// One lookup at the off-specular transmission peak. Mirroring about -N makes the reflected direction the peak.
-		float3 iceNormal = PBR::GetThinSurfaceNormal(worldNormal, viewDirection);
-		float3 iceTransmissionDirection = PBR::GetIceTransmissionDirection(iceNormal, viewDirection, material.Roughness);
-		float3 iceLookupDirection = -reflect(iceTransmissionDirection, iceNormal);
-#			if defined(SKYLIGHTING)
-		color.xyz += indirectLobeWeights.iceTransmission * DynamicCubemaps::GetDynamicCubemapSpecularIrradiance(-iceNormal, iceLookupDirection, 0.3f * material.Roughness, skylightingSH);
-#			else
-		color.xyz += indirectLobeWeights.iceTransmission * DynamicCubemaps::GetDynamicCubemapSpecularIrradiance(-iceNormal, iceLookupDirection, 0.3f * material.Roughness);
-#			endif
-	}
 #		endif
 
 	color.xyz = ColorManagement::LinearToScene(color.xyz);

@@ -12,6 +12,8 @@ namespace VanillaBinding
 		auto* state = globals::state;
 		auto* context = globals::d3d::context;
 		ID3D11Buffer* buffers[] = { state->permutationCB->CB(), state->sharedDataCB->CB(), state->featureDataCB->CB() };
+		// Shared Lighting vertex shaders use the per-draw ice thickness flag.
+		context->VSSetConstantBuffers(4, 1, buffers);
 		context->PSSetConstantBuffers(4, static_cast<UINT>(std::size(buffers)), buffers);
 		context->CSSetConstantBuffers(5, 2, buffers + 1);
 	}

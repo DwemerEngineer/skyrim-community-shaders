@@ -373,7 +373,8 @@ public:
 		THLand5HasDisplacement = 1 << 5,
 		ETMaterialModel = 0b111 << 6,
 		THLandHasDisplacement = 1 << 9,
-		TVMeshVariation = 1 << 10
+		TVMeshVariation = 1 << 10,
+		IceVertexThickness = 1 << 11
 	};
 
 	bool inWorld = false;
@@ -447,6 +448,8 @@ public:
 		uint RenderToUI;
 		// Model-space height of the grass mesh being drawn, for root-to-tip canopy occlusion.
 		float GrassCanopyHeight;
+		// Local-space Z bounds of the baked ice material; zero disables the basal fade.
+		std::array<float, 4> IceHeightBounds{};
 
 		bool operator==(const PermutationCB& other) const
 		{
@@ -455,7 +458,7 @@ public:
 			       ExtraShaderDescriptor == other.ExtraShaderDescriptor &&
 			       ExtraFeatureDescriptor == other.ExtraFeatureDescriptor &&
 			       EffectRadius == other.EffectRadius && BaseTextureIsWorking == other.BaseTextureIsWorking && RenderToUI == other.RenderToUI &&
-			       GrassCanopyHeight == other.GrassCanopyHeight;
+			       GrassCanopyHeight == other.GrassCanopyHeight && IceHeightBounds == other.IceHeightBounds;
 		}
 	};
 	STATIC_ASSERT_ALIGNAS_16(PermutationCB);

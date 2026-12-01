@@ -9,6 +9,10 @@
 #	define CS_HAIR_SHADING
 #endif
 
+#if defined(TRUE_PBR)
+#	include "Common/PBRMath.hlsli"
+#endif
+
 struct DirectContext
 {
 	float3 worldNormal;
@@ -21,6 +25,9 @@ struct DirectContext
 	float softShadow;
 #if defined(TRUE_PBR)
 	float backTransmissionVisibility;
+	float3 iceSunPath;            // Sun's marched in-scattering integral along the refracted view, unshadowed light color
+	float iceSunPathWeight;       // Share of the ice single scattering taken from iceSunPath
+	float iceSunScatteringScale;  // Occlusion of scattered sunlight by the clouds inside the ice
 	float3 coatWorldNormal;
 	float3 coatViewDir;
 	float3 coatLightDir;
@@ -116,8 +123,22 @@ struct MaterialProperties
 	float3 IceAbsorption;
 	float IceDepth;
 	float IceTransmissionWeight;
+	float3 IceSnowTransmission;
+	float3 IceSnowFrontScattering;
+	float IceHeightAttenuation;
 	float2 IceEnergyCompensation;
 	float3 IceViewTransmittance;
+	float IceScattering;
+	float IceViewInterface;
+	float IceViewCosine;
+	float IceTransmissionRoughness;
+	float3 IceExtinction;
+	float3 IceScatteringAlbedo;
+	float3 IceMultipleScatteringTail;
+	float3 IceRefractedView;
+	float IceCloudCover;
+	float IceCloudExtinction;
+	float3 IceViewAttenuation;
 #endif
 };
 

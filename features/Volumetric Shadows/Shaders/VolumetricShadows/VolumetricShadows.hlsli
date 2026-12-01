@@ -180,6 +180,112 @@ namespace VolumetricShadows
 		detailedShadow = lerp(1.0, ReduceBleeding(shadow, VSM_BLEEDING_REDUCTION), fadeFactor);
 		return lerp(1.0, shadow, fadeFactor);
 	}
+
+	// Game units along the light between the cascade's mean occluder depth and a light-space position.
+	// Clamped edge texels would measure an unrelated caster, so positions outside the cascade are not covered.
+	float GetVSMOccluderDistanceCascade(uint cascadeIndex, float3 positionLS, float depthToGameUnits, out bool covered)
+	{
+		covered = all(positionLS.xy >= 0.0) && all(positionLS.xy <= 1.0);
+		float2 moments = SharedShadowMap.SampleLevel(LinearSampler, saturate(positionLS.xy), 1u - cascadeIndex);
+		return max(positionLS.z - moments.x, 0.0) * depthToGameUnits;
+	}
+
+	// The orthographic depth row scales game units along the light into shadow map depth
+	float GetVSMDepthToGameUnits(float4x4 shadowProj)
+	{
+		return rcp(max(length(shadowProj[2].xyz), 1e-8));
+	}
+
+	// Blends the cascades like GetVSMShadow2D; returns -1 where the primary cascade does not cover the position.
+	// Selects rather than indexes the per-cascade values, which would spill them to indexable memory.
+	float GetVSMOccluderDistanceBlended(float3 positionLS[2], float depthToGameUnits[2], float cascadeSelect)
+	{
+		uint primaryCascade = uint(cascadeSelect);
+		bool covered;
+		float distance = GetVSMOccluderDistanceCascade(primaryCascade, primaryCascade == 0 ? positionLS[0] : positionLS[1], primaryCascade == 0 ? depthToGameUnits[0] : depthToGameUnits[1], covered);
+		[branch] if (covered && cascadeSelect > 0.0 && cascadeSelect < 1.0)
+		{
+			uint secondaryCascade = 1 - primaryCascade;
+			bool secondaryCovered;
+			float distanceBlend = GetVSMOccluderDistanceCascade(secondaryCascade, secondaryCascade == 0 ? positionLS[0] : positionLS[1], secondaryCascade == 0 ? depthToGameUnits[0] : depthToGameUnits[1], secondaryCovered);
+			if (secondaryCovered)
+				distance = lerp(distance, distanceBlend, smoothstep(0, 1, cascadeSelect));
+		}
+		return covered ? distance : -1.0;
+	}
+
+	float GetVSMCascadeSelect(DirectionalShadowLightData directionalShadowLightData, float shadowMapDepth)
+	{
+		return saturate((shadowMapDepth - directionalShadowLightData.StartSplitDistances.y) / (directionalShadowLightData.EndSplitDistances.x - directionalShadowLightData.StartSplitDistances.y));
+	}
+
+	// Distance the directional light travels through shadow casters before reaching a position, in game units
+	// [Dachsbacher and Stamminger 2003, "Translucent Shadow Maps"]. The mean of the depth moments stands in for
+	// the first caster, so the distance is filtered like the shadow map. Weight is 1 where the cascades cover
+	// the position and fades to 0 at their far end.
+	float GetVSMOccluderDistance(float3 position, out float weight)
+	{
+		DirectionalShadowLightData directionalShadowLightData = DirectionalShadowLights[0];
+
+		float shadowMapDepth = SharedData::GetScreenDepth(FrameBuffer::GetShadowDepth(position));
+		if (shadowMapDepth >= directionalShadowLightData.EndSplitDistances.y) {
+			weight = 0.0;
+			return 0.0;
+		}
+
+		float3 positionWS = position + FrameBuffer::CameraPosAdjust.xyz;
+		float3 positionLS[2];
+		float depthToGameUnits[2];
+		[unroll] for (uint cascade = 0; cascade < 2; cascade++)
+		{
+			positionLS[cascade] = mul(directionalShadowLightData.ShadowProj[cascade], float4(positionWS, 1)).xyz;
+			depthToGameUnits[cascade] = GetVSMDepthToGameUnits(directionalShadowLightData.ShadowProj[cascade]);
+		}
+		float distance = GetVSMOccluderDistanceBlended(positionLS, depthToGameUnits, GetVSMCascadeSelect(directionalShadowLightData, shadowMapDepth));
+
+		float fade = saturate(shadowMapDepth / directionalShadowLightData.EndSplitDistances.y);
+		weight = distance >= 0.0 ? 1.0 - pow(fade * fade, 8) : 0.0;
+		return max(distance, 0.0);
+	}
+
+	// GetVSMOccluderDistance at four fractions of a segment, each with its own cascade blend and coverage.
+	// The view depth and the cascade projections are affine, so only the segment's ends are transformed.
+	// Samples outside the cascades return -1.
+	float4 GetVSMOccluderDistances(float3 startPosition, float3 endPosition, float4 fractions, out float weight)
+	{
+		DirectionalShadowLightData directionalShadowLightData = DirectionalShadowLights[0];
+
+		float startDepth = SharedData::GetScreenDepth(FrameBuffer::GetShadowDepth(startPosition));
+		float endDepth = SharedData::GetScreenDepth(FrameBuffer::GetShadowDepth(endPosition));
+		if (min(startDepth, endDepth) >= directionalShadowLightData.EndSplitDistances.y) {
+			weight = 0.0;
+			return -1.0;
+		}
+
+		float3 startLS[2], endLS[2];
+		float depthToGameUnits[2];
+		[unroll] for (uint cascade = 0; cascade < 2; cascade++)
+		{
+			float4x4 shadowProj = directionalShadowLightData.ShadowProj[cascade];
+			startLS[cascade] = mul(shadowProj, float4(startPosition + FrameBuffer::CameraPosAdjust.xyz, 1)).xyz;
+			endLS[cascade] = mul(shadowProj, float4(endPosition + FrameBuffer::CameraPosAdjust.xyz, 1)).xyz;
+			depthToGameUnits[cascade] = GetVSMDepthToGameUnits(shadowProj);
+		}
+
+		float4 distances;
+		[unroll] for (uint i = 0; i < 4; i++)
+		{
+			float shadowMapDepth = lerp(startDepth, endDepth, fractions[i]);
+			float3 positionLS[2] = { lerp(startLS[0], endLS[0], fractions[i]), lerp(startLS[1], endLS[1], fractions[i]) };
+			distances[i] = shadowMapDepth < directionalShadowLightData.EndSplitDistances.y ?
+			                   GetVSMOccluderDistanceBlended(positionLS, depthToGameUnits, GetVSMCascadeSelect(directionalShadowLightData, shadowMapDepth)) :
+			                   -1.0;
+		}
+
+		float fade = saturate(0.5 * (startDepth + endDepth) / directionalShadowLightData.EndSplitDistances.y);
+		weight = 1.0 - pow(fade * fade, 8);
+		return distances;
+	}
 }
 
 #endif  // __VOLUMETRIC_SHADOWS_HLSLI__
