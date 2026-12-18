@@ -12,7 +12,7 @@
  * a given pair of incoming and outgoing directions.
  *
  * This namespace contains fundamental physically-based rendering (PBR) utilities:
- * - Diffuse BRDFs: Lambert, Burley, Oren-Nayar, Gotanda, Chan
+ * - Diffuse BRDFs: Lambert, Burley, Oren-Nayar, OrenIbarFast, Gotanda, Chan
  * - Specular components: Fresnel (F), Distribution (D), Visibility (Vis)
  * - Microfacet models: GGX, Beckmann, Charlie (for sheen/microflakes)
  * - Helper functions: IOR conversions, environment BRDF approximations
@@ -35,6 +35,54 @@ namespace BRDF
 	float Diffuse_Lambert()
 	{
 		return 1.0 / Math::PI;
+	}
+
+	// FON A coefficient and the OrenIbarFast multiple-scattering deficit polynomial.
+	static const float OrenIbarFastFON = 0.2877934092;
+	static const float3 OrenIbarFastDeficit = float3(0.6859980341, 0.3298463334, -0.3956131981);
+
+	/// @brief EON/Fujii diffuse with the OrenIbarFast cubic multiple-scattering approximation.
+	/// @param albedo Linear diffuse albedo, used only to tint multiple scattering.
+	/// @return Cosine-weighted diffuse factor. The caller supplies material color and 1/pi once.
+	float3 OrenIbarFast(float NdotL, float NdotV, float VdotL, float roughness, float3 albedo)
+	{
+		NdotL = saturate(NdotL);
+		NdotV = saturate(NdotV);
+		float NdotLNdotV = NdotL * NdotV;
+		float s = VdotL - NdotLNdotV;
+		float invM = rcp(max(max(NdotL, NdotV), EPSILON_DIVISION));
+		float st = min(s, 0.0) + max(s, 0.0) * invM;
+
+		float A = rcp(1.0 + OrenIbarFastFON * roughness);
+		float B = roughness * A;
+		float2 LV = float2(NdotL, NdotV);
+		float2 deficitShape = OrenIbarFastDeficit.x + LV * (OrenIbarFastDeficit.y + OrenIbarFastDeficit.z * LV);
+		float singleScatter = A + B * st;
+		float multiScatter = (B * NdotLNdotV) * deficitShape.x * deficitShape.y;
+		return NdotL * (singleScatter + albedo * multiScatter);
+	}
+
+	/// @brief White-albedo evaluation. Material color is applied outside the scattering model.
+	float OrenIbarFast(float NdotL, float NdotV, float VdotL, float roughness)
+	{
+		return OrenIbarFast(NdotL, NdotV, VdotL, roughness, 1.0.xxx).x;
+	}
+
+	/// @brief Approximate hemispherical integral of colored OrenIbarFast, including diffuse albedo.
+	float3 OrenIbarFastDirectionalAlbedo(float NdotV, float roughness, float3 albedo)
+	{
+		NdotV = saturate(NdotV);
+		float A = rcp(1.0 + OrenIbarFastFON * roughness);
+		float B = roughness * A;
+		// Polynomial FON integral from Portsmouth, Kutz and Hill, EON (JCGT 2025).
+		// https://jcgt.org/published/0014/01/06/
+		float mucomp = 1.0 - NdotV;
+		float GoverPi = mucomp * (0.0571085289 + mucomp * (0.491881867 + mucomp * (-0.332181442 + mucomp * 0.0714429953)));
+		float deficitShape = OrenIbarFastDeficit.x + NdotV * (OrenIbarFastDeficit.y + OrenIbarFastDeficit.z * NdotV);
+		// 2 * integral_0^1 mu^2 * deficitShape(mu) dmu.
+		const float deficitIntegral = 2.0 * dot(OrenIbarFastDeficit, float3(1.0 / 3.0, 1.0 / 4.0, 1.0 / 5.0));
+		float multiScatter = B * NdotV * deficitShape * deficitIntegral;
+		return albedo * (A + B * GoverPi + albedo * multiScatter);
 	}
 
 	// [Burley 2012, "Physically-Based Shading at Disney"]
@@ -110,11 +158,16 @@ namespace BRDF
 	}
 
 	// [Kutz et al. 2021, "Novel aspects of the Adobe Standard Material" ]
+	float3 AdobeF82Coefficient(float3 F0, float3 F82)
+	{
+		const float K = 49.0 / 46656.0;
+		return (K - K * F82) * (7776.0 + 9031.0 * F0);
+	}
+
 	float3 F_AdobeF82(float3 F0, float3 F82, float VdotH)
 	{
 		const float Fc = pow(1 - VdotH, 5);
-		const float K = 49.0 / 46656.0;
-		float3 b = (K - K * F82) * (7776.0 + 9031.0 * F0);
+		float3 b = AdobeF82Coefficient(F0, F82);
 		return saturate(F0 + Fc * ((1 - F0) - b * (VdotH - VdotH * VdotH)));
 	}
 

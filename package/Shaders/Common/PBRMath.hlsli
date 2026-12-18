@@ -37,7 +37,10 @@ namespace PBR
 		static const uint ProjectedGlint = (1 << 12);
 		static const uint Foliage = (1 << 13);
 		static const uint ThinSurface = (1 << 14);
-		static const uint HasFuzzRoughnessTexture = (1 << 15);
+		static const uint HasFuzzRoughnessMap = (1 << 15);
+		static const uint HasAnisotropyMap = (1 << 16);
+		static const uint HasAnisotropyAngleMap = (1 << 17);
+		static const uint HasSpecRoughnessMap = (1 << 18);
 	}
 
 	bool IsFoliageMaterial(uint flags)
@@ -83,6 +86,12 @@ namespace PBR
 		static const uint LandTile5HasGlint = (1 << 17);
 	}
 
+	/// @brief Combine a precomputed distribution and Fresnel term with approximate Smith visibility
+	float3 SpecularMicrofacetWithFresnel(float D, float roughness, float NdotL, float NdotV, float3 F)
+	{
+		return D * BRDF::Vis_SmithJointApprox(roughness, NdotV, NdotL) * F;
+	}
+
 	/// @brief Evaluate GGX microfacet specular BRDF (D * Vis * F)
 	/// @param roughness Perceptual roughness [0,1]
 	/// @param F0 Reflectance at normal incidence
@@ -95,10 +104,9 @@ namespace PBR
 	float3 SpecularMicrofacet(float roughness, float3 F0, float NdotL, float NdotV, float NdotH, float VdotH, out float3 F)
 	{
 		float D = BRDF::D_GGX(roughness, NdotH);
-		float G = BRDF::Vis_SmithJointApprox(roughness, NdotV, NdotL);
 		F = BRDF::F_Schlick(F0, VdotH);
 
-		return D * G * F;
+		return SpecularMicrofacetWithFresnel(D, roughness, NdotL, NdotV, F);
 	}
 
 	/// @brief Directional albedo of a GGX specular lobe from the split-sum environment BRDF
@@ -246,9 +254,10 @@ namespace PBR
 	/// @param N Surface normal, facing the viewer
 	/// @param NdotV Dot product of normal and view direction
 	/// @param roughness Fuzz roughness [0.01,1]
-	/// @return Basis and coefficients for FuzzLobe and FuzzLobeTransmitted
+	/// @param coefficients Precomputed inverse matrix coefficients. A zero first coefficient uses the analytic fit.
+	/// @return Basis and coefficients for FuzzLobe
 	/// @note Rational fits from the MaterialX reference implementation (mx_microfacet_sheen.glsl).
-	FuzzLTC CreateFuzzLTC(float3 V, float3 N, float NdotV, float roughness)
+	FuzzLTC CreateFuzzLTC(float3 V, float3 N, float NdotV, float roughness, float2 coefficients)
 	{
 		FuzzLTC ltc;
 		ltc.X = V - N * NdotV;
@@ -257,9 +266,14 @@ namespace PBR
 		ltc.Y = cross(N, ltc.X);
 		ltc.N = N;
 
-		ltc.aInv = (2.58126 * NdotV + 0.813703 * roughness) * roughness / (1.0 + 0.310327 * NdotV * NdotV + 2.60994 * NdotV * roughness);
-		ltc.bInv = sqrt(1.0 - NdotV) * (roughness - 1.0) * roughness * roughness * roughness /
-		           (0.0000254053 + 1.71228 * NdotV - 1.71506 * NdotV * roughness + 1.34174 * roughness * roughness);
+		[branch] if (coefficients.x <= 0.0f)
+		{
+			coefficients.x = (2.58126 * NdotV + 0.813703 * roughness) * roughness / (1.0 + 0.310327 * NdotV * NdotV + 2.60994 * NdotV * roughness);
+			coefficients.y = sqrt(1.0 - NdotV) * (roughness - 1.0) * roughness * roughness * roughness /
+			                 (0.0000254053 + 1.71228 * NdotV - 1.71506 * NdotV * roughness + 1.34174 * roughness * roughness);
+		}
+		ltc.aInv = coefficients.x;
+		ltc.bInv = coefficients.y;
 		return ltc;
 	}
 

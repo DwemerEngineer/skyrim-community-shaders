@@ -13,6 +13,9 @@ enum class PBRFlags : uint32_t
 	HairMarschner = 1 << 6,
 	Foliage = 1 << 7,
 	ThinSurface = 1 << 8,
+	SpecularAnisotropyTexture = 1 << 9,
+	SpecularAnisotropyAngleTexture = 1 << 10,
+	SpecularRoughnessTexture = 1 << 11,
 };
 
 enum class PBRShaderFlags : uint32_t
@@ -32,7 +35,10 @@ enum class PBRShaderFlags : uint32_t
 	ProjectedGlint = 1 << 12,
 	Foliage = 1 << 13,
 	ThinSurface = 1 << 14,
-	HasFuzzRoughnessTexture = 1 << 15,
+	HasFuzzRoughnessMap = 1 << 15,
+	HasAnisotropyMap = 1 << 16,
+	HasAnisotropyAngleMap = 1 << 17,
+	HasSpecRoughnessMap = 1 << 18,
 };
 
 /**
@@ -52,6 +58,7 @@ public:
 		TruePBR::PBRMaterialObjectData* materialObjectData = nullptr;
 		std::optional<std::array<float, 4>> nifThinSurfaceParameters;
 		std::optional<std::array<float, 2>> nifFuzzParameters;
+		std::optional<uint32_t> nifAnisoMaps;
 		/**
 		 * FormID of the TESObjectREFR whose Clone3D call last wrote MATO data to this
 		 * material.  Used by the fork-before-write check to detect when a pooled material
@@ -65,6 +72,7 @@ public:
 	inline static constexpr auto RmaosTexture = static_cast<RE::BSTextureSet::Texture>(5);
 	inline static constexpr auto EmissiveTexture = static_cast<RE::BSTextureSet::Texture>(2);
 	inline static constexpr auto DisplacementTexture = static_cast<RE::BSTextureSet::Texture>(3);
+	inline static constexpr auto RoughnessTexture = static_cast<RE::BSTextureSet::Texture>(4);
 	inline static constexpr auto FeaturesTexture0 = static_cast<RE::BSTextureSet::Texture>(7);
 	inline static constexpr auto FeaturesTexture1 = static_cast<RE::BSTextureSet::Texture>(6);
 
@@ -148,8 +156,10 @@ public:
 	void ApplyTextureSetData(const TruePBR::PBRTextureSetData& textureSetData);
 	/** @brief Applies the four finite values in the NIF PBRThinSurface extra-data block. */
 	bool ApplyNifThinSurfaceParameters(std::span<const float> parameters);
-	/** @brief Applies PBRFuzz extra data: roughness (negative uses base) and slot 4 green roughness enable (0 or 1). */
+	/** @brief Applies PBRFuzz extra data: roughness (negative uses base) and slot 5 red roughness enable (0 or 1). */
 	bool ApplyNifFuzzParameters(std::span<const float> parameters);
+	/** @brief Applies the PBRAniso extra-data mask for slot 5 anisotropy strength, angle and specular roughness. */
+	bool ApplyNifAnisoMaps(uint32_t maps);
 	/**
 	 * @brief Applies projected material object parameters (base color scale, roughness, specular, glint) to this material.
 	 * @param materialObjectData The material object configuration to apply.
@@ -234,6 +244,7 @@ public:
 	RE::NiColor fuzzColor;
 	float fuzzWeight = 0.f;
 	float fuzzRoughness = -1.f;
+	float baseDiffuseRoughness = -1.f;
 	bool fuzzRoughnessTexture = false;
 
 	GlintParameters glintParameters;
@@ -241,10 +252,13 @@ public:
 	// Roughness in r, metallic in g, AO in b, nonmetal reflectance in a
 	RE::NiPointer<RE::NiSourceTexture> rmaosTexture;
 
+	// Slot 5: fuzz roughness in R, specular roughness in G, anisotropy in B and rotation in A.
+	RE::NiPointer<RE::NiSourceTexture> roughnessTexture;
+
 	// Emission color in rgb
 	RE::NiPointer<RE::NiSourceTexture> emissiveTexture;
 
-	// Displacement in r, fuzz roughness in g when fuzzRoughnessTexture is set
+	// Slot 4: displacement in R.
 	RE::NiPointer<RE::NiSourceTexture> displacementTexture;
 
 	// Subsurface map (subsurface color in rgb, thickness in a) / Coat map (coat color in rgb, coat strength in a)

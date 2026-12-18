@@ -11,7 +11,7 @@ Texture2D<float3> SpecularTexture : register(t0);
 Texture2D<unorm float3> AlbedoTexture : register(t1);
 Texture2D<unorm float3> NormalRoughnessTexture : register(t2);
 Texture2D<float3> MasksTexture : register(t3);
-Texture2D<unorm float> Masks2Texture : register(t9);
+Texture2D<unorm float4> Masks2Texture : register(t9);
 
 RWTexture2D<float4> MainRW : register(u0);
 RWTexture2D<float4> NormalTAAMaskSpecularMaskRW : register(u1);
@@ -206,12 +206,19 @@ void SampleSSGISpecular(uint2 pixCoord, sh2 lobe, inout float ao, out float3 il,
 
 	if (any(reflectance > 0.0)) {
 		float3 V = -normalize(positionWS.xyz);
-		float3 R = reflect(-V, normalWS);
+		float3 reflectionNormal = normalWS;
+		const float4 masks2 = Masks2Texture[dispatchID.xy];
+		[branch] if (masks2.w >= 1.0f && any(masks2.yz > 0.0f))
+		{
+			const float3 reflectionNormalVS = GBuffer::DecodeNormal(masks2.yz);
+			reflectionNormal = normalize(mul(FrameBuffer::CameraViewInverse, float4(reflectionNormalVS, 0)).xyz);
+		}
+		float3 R = reflect(-V, reflectionNormal);
 
 		float roughness = 1.0 - glossiness;
 		float level = roughness * 8.0;
 
-		sh2 specularLobe = SphericalHarmonics::FauxSpecularLobe(normalWS, V, roughness);
+		sh2 specularLobe = SphericalHarmonics::FauxSpecularLobe(reflectionNormal, V, roughness);
 
 		float3 finalIrradiance = 0;
 

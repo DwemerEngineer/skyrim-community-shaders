@@ -57,6 +57,7 @@ void BSLightingShaderMaterialPBR::CopyMembers(RE::BSShaderMaterial* that)
 	fuzzColor = pbrThat->fuzzColor;
 	fuzzWeight = pbrThat->fuzzWeight;
 	fuzzRoughness = pbrThat->fuzzRoughness;
+	baseDiffuseRoughness = pbrThat->baseDiffuseRoughness;
 	fuzzRoughnessTexture = pbrThat->fuzzRoughnessTexture;
 	glintParameters = pbrThat->glintParameters;
 	projectedMaterialBaseColorScale = pbrThat->projectedMaterialBaseColorScale;
@@ -65,6 +66,7 @@ void BSLightingShaderMaterialPBR::CopyMembers(RE::BSShaderMaterial* that)
 	projectedMaterialGlintParameters = pbrThat->projectedMaterialGlintParameters;
 
 	rmaosTexture = pbrThat->rmaosTexture;
+	roughnessTexture = pbrThat->roughnessTexture;
 	emissiveTexture = pbrThat->emissiveTexture;
 	displacementTexture = pbrThat->displacementTexture;
 	featuresTexture0 = pbrThat->featuresTexture0;
@@ -82,6 +84,7 @@ std::uint32_t BSLightingShaderMaterialPBR::ComputeCRC32(uint32_t srcHash)
 		uint32_t nifThinSurfaceFlags = 0;
 		uint32_t hasNifThinSurfaceParameters = 0;
 		uint32_t hasNifFuzzParameters = 0;
+		uint32_t hasNifAnisoMaps = 0;
 		uint32_t fuzzRoughnessTexture = 0;
 		float subsurfaceBalance = 0.75f;
 		std::array<float, 3> thinSurfaceParameters = { 0.5f, 0.5f, 1.f };
@@ -90,6 +93,7 @@ std::uint32_t BSLightingShaderMaterialPBR::ComputeCRC32(uint32_t srcHash)
 		std::array<float, 3> fuzzColor = { 0.f, 0.f, 0.f };
 		float fuzzWeight = 0.f;
 		float fuzzRoughness = -1.f;
+		float baseDiffuseRoughness = -1.f;
 		float screenSpaceScale = 0.f;
 		float logMicrofacetDensity = 0.f;
 		float microfacetRoughness = 0.f;
@@ -102,6 +106,7 @@ std::uint32_t BSLightingShaderMaterialPBR::ComputeCRC32(uint32_t srcHash)
 		float projectedMaterialMicrofacetRoughness = 0.f;
 		float projectedMaterialDensityRandomization = 0.f;
 		uint32_t rmaodHash = 0;
+		uint32_t roughnessHash = 0;
 		uint32_t emissiveHash = 0;
 		uint32_t displacementHash = 0;
 		uint32_t features0Hash = 0;
@@ -117,6 +122,7 @@ std::uint32_t BSLightingShaderMaterialPBR::ComputeCRC32(uint32_t srcHash)
 		if (const auto it = All.find(this); it != All.end()) {
 			hashes.hasNifThinSurfaceParameters = it->second.nifThinSurfaceParameters.has_value();
 			hashes.hasNifFuzzParameters = it->second.nifFuzzParameters.has_value();
+			hashes.hasNifAnisoMaps = it->second.nifAnisoMaps.has_value();
 		}
 	}
 
@@ -130,6 +136,7 @@ std::uint32_t BSLightingShaderMaterialPBR::ComputeCRC32(uint32_t srcHash)
 	hashes.fuzzColor[2] = fuzzColor[2] * 100.f;
 	hashes.fuzzWeight = fuzzWeight * 100.f;
 	hashes.fuzzRoughness = GetFuzzRoughness() * 100.f;
+	hashes.baseDiffuseRoughness = baseDiffuseRoughness;
 	hashes.screenSpaceScale = glintParameters.screenSpaceScale * 100.f;
 	hashes.logMicrofacetDensity = glintParameters.logMicrofacetDensity * 100.f;
 	hashes.microfacetRoughness = glintParameters.microfacetRoughness * 100.f;
@@ -147,6 +154,7 @@ std::uint32_t BSLightingShaderMaterialPBR::ComputeCRC32(uint32_t srcHash)
 	DiscardMislinkedTextureSet(textureSet);
 	if (textureSet != nullptr) {
 		hashes.rmaodHash = RE::BSCRC32<const char*>()(textureSet->GetTexturePath(RmaosTexture));
+		hashes.roughnessHash = RE::BSCRC32<const char*>()(textureSet->GetTexturePath(RoughnessTexture));
 		hashes.emissiveHash = RE::BSCRC32<const char*>()(textureSet->GetTexturePath(EmissiveTexture));
 		hashes.displacementHash = RE::BSCRC32<const char*>()(textureSet->GetTexturePath(DisplacementTexture));
 		hashes.features0Hash = RE::BSCRC32<const char*>()(textureSet->GetTexturePath(FeaturesTexture0));
@@ -167,12 +175,23 @@ RE::BSShaderMaterial::Feature BSLightingShaderMaterialPBR::GetFeature() const
 void BSLightingShaderMaterialPBR::ApplyTextureSetData(const TruePBR::PBRTextureSetData& textureSetData)
 {
 	specularColorScale = textureSetData.roughnessScale;
+	baseDiffuseRoughness = std::clamp(textureSetData.baseDiffuseRoughness, -1.f, 1.f);
 	specularPower = textureSetData.specularLevel;
 	rimLightPower = textureSetData.displacementScale;
 	subsurfaceBalance = std::clamp(textureSetData.subsurfaceBalance, 0.f, 1.f);
 
-	pbrFlags.reset(PBRFlags::ThinSurface, PBRFlags::Foliage);
+	pbrFlags.reset(PBRFlags::ThinSurface, PBRFlags::Foliage, PBRFlags::SpecularAnisotropyTexture, PBRFlags::SpecularAnisotropyAngleTexture, PBRFlags::SpecularRoughnessTexture);
 	pbrFlags.set(nifThinSurfaceFlags.get());
+
+	if (textureSetData.specRoughnessTex) {
+		pbrFlags.set(PBRFlags::SpecularRoughnessTexture);
+	}
+	if (textureSetData.specAnisoTex) {
+		pbrFlags.set(PBRFlags::SpecularAnisotropyTexture);
+	}
+	if (textureSetData.specAnisoAngleTex) {
+		pbrFlags.set(PBRFlags::SpecularAnisotropyAngleTexture);
+	}
 
 	if (textureSetData.thinSurface) {
 		pbrFlags.set(PBRFlags::ThinSurface);
@@ -201,7 +220,7 @@ void BSLightingShaderMaterialPBR::ApplyTextureSetData(const TruePBR::PBRTextureS
 			fuzzColor = textureSetData.fuzzColor;
 			fuzzWeight = textureSetData.fuzzWeight;
 			fuzzRoughness = textureSetData.fuzzRoughness;
-			fuzzRoughnessTexture = textureSetData.fuzzRoughnessTexture;
+			fuzzRoughnessTexture = textureSetData.fuzzRoughnessTex;
 		}
 	}
 
@@ -215,6 +234,35 @@ void BSLightingShaderMaterialPBR::ApplyTextureSetData(const TruePBR::PBRTextureS
 	if (const auto it = All.find(this); it != All.end() && it->second.nifFuzzParameters) {
 		ApplyNifFuzzParameters(*it->second.nifFuzzParameters);
 	}
+
+	if (const auto it = All.find(this); it != All.end() && it->second.nifAnisoMaps) {
+		ApplyNifAnisoMaps(*it->second.nifAnisoMaps);
+	}
+}
+
+bool BSLightingShaderMaterialPBR::ApplyNifAnisoMaps(uint32_t maps)
+{
+	constexpr uint32_t strengthMap = 1u << 0;
+	constexpr uint32_t angleMap = 1u << 1;
+	constexpr uint32_t roughnessMap = 1u << 2;
+	if ((maps & ~(strengthMap | angleMap | roughnessMap)) != 0) {
+		return false;
+	}
+
+	pbrFlags.reset(PBRFlags::SpecularAnisotropyTexture, PBRFlags::SpecularAnisotropyAngleTexture, PBRFlags::SpecularRoughnessTexture);
+	if ((maps & strengthMap) != 0) {
+		pbrFlags.set(PBRFlags::SpecularAnisotropyTexture);
+	}
+	if ((maps & angleMap) != 0) {
+		pbrFlags.set(PBRFlags::SpecularAnisotropyAngleTexture);
+	}
+	if ((maps & roughnessMap) != 0) {
+		pbrFlags.set(PBRFlags::SpecularRoughnessTexture);
+	}
+
+	std::lock_guard lock(AllMutex);
+	All[this].nifAnisoMaps = maps;
+	return true;
 }
 
 bool BSLightingShaderMaterialPBR::ApplyNifFuzzParameters(std::span<const float> parameters)
@@ -286,8 +334,12 @@ void BSLightingShaderMaterialPBR::OnLoadTextureSet(std::uint64_t arg1, RE::BSTex
 			textureSet = RE::NiPointer(inTextureSet);
 		}
 		DiscardMislinkedTextureSet(textureSet);
+		roughnessTexture.reset();
 		if (textureSet != nullptr) {
 			textureSet->SetTexture(RmaosTexture, rmaosTexture);
+			if (const auto* path = textureSet->GetTexturePath(RoughnessTexture); path && *path) {
+				textureSet->SetTexture(RoughnessTexture, roughnessTexture);
+			}
 			textureSet->SetTexture(EmissiveTexture, emissiveTexture);
 			textureSet->SetTexture(DisplacementTexture, displacementTexture);
 			textureSet->SetTexture(FeaturesTexture0, featuresTexture0);
@@ -303,9 +355,12 @@ void BSLightingShaderMaterialPBR::OnLoadTextureSet(std::uint64_t arg1, RE::BSTex
 				if (textureSetData) {
 					ApplyTextureSetData(*textureSetData);
 					All[this].textureSetData = textureSetData;
-				} else if (const auto it = All.find(this); it != All.end()) {
-					it->second.textureSetData = nullptr;
-					it->second.nifThinSurfaceParameters.reset();
+				} else {
+					baseDiffuseRoughness = -1.f;
+					if (const auto it = All.find(this); it != All.end()) {
+						it->second.textureSetData = nullptr;
+						it->second.nifThinSurfaceParameters.reset();
+					}
 				}
 			}
 		}
@@ -321,6 +376,7 @@ void BSLightingShaderMaterialPBR::ClearTextures()
 {
 	BSLightingShaderMaterialBase::ClearTextures();
 	rmaosTexture.reset();
+	roughnessTexture.reset();
 	emissiveTexture.reset();
 	displacementTexture.reset();
 	featuresTexture0.reset();
@@ -365,6 +421,9 @@ uint32_t BSLightingShaderMaterialPBR::GetTextures(RE::NiSourceTexture** textures
 	}
 	if (rmaosTexture != nullptr) {
 		textures[textureIndex++] = rmaosTexture.get();
+	}
+	if (roughnessTexture != nullptr) {
+		textures[textureIndex++] = roughnessTexture.get();
 	}
 	if (emissiveTexture != nullptr) {
 		textures[textureIndex++] = emissiveTexture.get();

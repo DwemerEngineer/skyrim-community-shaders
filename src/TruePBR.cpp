@@ -27,6 +27,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	TruePBR::PBRTextureSetData,
 	roughnessScale,
+	baseDiffuseRoughness,
 	displacementScale,
 	specularLevel,
 	subsurfaceColor,
@@ -45,7 +46,10 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	fuzzColor,
 	fuzzWeight,
 	fuzzRoughness,
-	fuzzRoughnessTexture,
+	fuzzRoughnessTex,
+	specRoughnessTex,
+	specAnisoTex,
+	specAnisoAngleTex,
 	glintParameters);
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
@@ -59,7 +63,22 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(
 	TruePBR::Settings,
 	VertexAOStrength,
 	EnableMicroShadows,
-	MicroShadowStrength);
+	MicroShadowStrength,
+	UseOrenIbarFast,
+	EnableSpecular,
+	PreserveDiffuseColor,
+	OpenPBRMetalnessMixing,
+	OpenPBRSpecular,
+	OpenPBRMetalBRDF,
+	OverrideSpecularInputs,
+	BaseWeight,
+	BaseMetalness,
+	BaseColor,
+	SpecularWeight,
+	SpecularColor,
+	SpecularRoughness,
+	SpecularIOR,
+	SpecularAnisotropy);
 
 #define CHECK_PBR_TEXTURE(textureName)                                                                         \
 	if (!(pbrMaterial->textureName)) {                                                                         \
@@ -393,6 +412,33 @@ void TruePBR::DrawDebugSection()
 	if (!section)
 		return;
 
+	const auto checkboxTip = [](const char* label, uint& value, const char* tooltip) {
+		bool enabled = value != 0;
+		if (Util::CheckboxTip(label, &enabled, tooltip))
+			value = enabled;
+	};
+
+	checkboxTip(T(TKEY("use_oren_ibar_fast"), "Use OrenIbarFast (A/B)"), settings.UseOrenIbarFast, T(TKEY("use_oren_ibar_fast_tooltip"), "Checked: OrenIbarFast. Unchecked: Lambert. Switches the diffuse model immediately without recompiling shaders. Preserve Diffuse Color controls OrenIbarFast color and ambient behavior. Specular energy weighting is identical in both modes."));
+	checkboxTip(T(TKEY("preserve_diffuse_color"), "Preserve Diffuse Color"), settings.PreserveDiffuseColor, T(TKEY("preserve_diffuse_color_tooltip"), "Only affects OrenIbarFast, including colored coats. Checked: evaluates white scattering, applies material color afterward and uses Lambert ambient lighting. Unchecked: uses colored multiple scattering with its matching ambient approximation, allowing rough surfaces to darken and saturate. Changes apply immediately without recompiling shaders."));
+	checkboxTip(T(TKEY("enable_specular"), "Enable Specular"), settings.EnableSpecular, T(TKEY("enable_specular_tooltip"), "Enables PBR specular highlights, environment reflections and wetness reflections immediately without recompiling shaders. Disable for diffuse-only comparisons. The diffuse lobe keeps the same energy weighting in either mode."));
+	checkboxTip(T(TKEY("openpbr_metalness_mixing"), "OpenPBR Metalness Mixing"), settings.OpenPBRMetalnessMixing, T(TKEY("openpbr_metalness_mixing_tooltip"), "Blends the completed dielectric and metal substrate responses using the existing metalness map. Evaluates diffuse scattering before weighting by the nonmetal fraction. Unchecked: blends F0 first. Most visible at intermediate metalness. Changes apply immediately."));
+	checkboxTip(T(TKEY("openpbr_specular"), "OpenPBR Dielectric Specular"), settings.OpenPBRSpecular, T(TKEY("openpbr_specular_tooltip"), "Uses dielectric Fresnel from the material IOR/F0, full Smith GGX visibility and LUT-based energy compensation. Prefiltered environment lighting uses the LUT's Schlick integral. Enable Specular to see reflections."));
+	checkboxTip(T(TKEY("openpbr_metal_brdf"), "OpenPBR Metal BRDF"), settings.OpenPBRMetalBRDF, T(TKEY("openpbr_metal_brdf_tooltip"), "Uses F82 metal edge tint for direct highlights and environment reflections. Specular Color supplies the tint when input overrides are enabled. White gives the neutral Schlick curve. Enable Specular to see reflections."));
+
+	if (ImGui::TreeNodeEx(T(TKEY("specular_inputs"), "OpenPBR Specular Inputs"), ImGuiTreeNodeFlags_DefaultOpen)) {
+		checkboxTip(T(TKEY("override_specular_inputs"), "Override Specular Inputs"), settings.OverrideSpecularInputs, T(TKEY("override_specular_inputs_tooltip"), "Applies the same input adjustments to both A/B modes on regular opaque PBR substrates. Defaults inherit the material: negative roughness, metalness and IOR use the existing maps/F0; colors and weights are neutral multipliers. Normals and tangents remain mesh/material inputs. Coats, hair and thin surfaces retain their own inputs."));
+		ImGui::SliderFloat(T(TKEY("input_base_weight"), "Base Weight"), &settings.BaseWeight, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::ColorEdit3(T(TKEY("input_base_color"), "Base Color Multiplier"), settings.BaseColor.data());
+		ImGui::SliderFloat(T(TKEY("input_base_metalness"), "Base Metalness (-1 = Material)"), &settings.BaseMetalness, -1.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+		Util::SliderFloatTip(T(TKEY("input_specular_weight"), "Specular Weight"), &settings.SpecularWeight, 0.0f, 2.0f, "%.3f", T(TKEY("input_specular_weight_tooltip"), "Scales the material's dielectric F0, or the F0 derived from an explicit Specular IOR, with a physical reflectivity clamp. For metals it scales the completed reflection and is clamped to one. One preserves the existing value; zero removes substrate specular at every angle."), ImGuiSliderFlags_AlwaysClamp);
+		ImGui::ColorEdit3(T(TKEY("input_specular_color"), "Specular Color / Metal Edge Tint"), settings.SpecularColor.data());
+		Util::HoverTip(T(TKEY("input_specular_color_tooltip"), "Linear RGB. Tints dielectric reflection. With OpenPBR Metal BRDF enabled, it controls the Fresnel tint near 82 degrees for direct highlights and environment reflections. White is neutral."));
+		ImGui::SliderFloat(T(TKEY("input_specular_ior"), "Specular IOR (-1 = Material)"), &settings.SpecularIOR, -1.0f, 3.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+		ImGui::SliderFloat(T(TKEY("input_specular_roughness"), "Specular Roughness (-1 = Material)"), &settings.SpecularRoughness, -1.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+		Util::SliderFloatTip(T(TKEY("input_specular_anisotropy"), "Specular Anisotropy (-1 = Material)"), &settings.SpecularAnisotropy, -1.0f, 1.0f, "%.3f", T(TKEY("input_specular_anisotropy_tooltip"), "A negative value inherits the material's anisotropy map. Zero gives an isotropic highlight; higher values stretch the direct GGX highlight along the material tangent. OpenPBR Dielectric Specular also uses anisotropic Smith visibility. Prefiltered reflections remain isotropic."), ImGuiSliderFlags_AlwaysClamp);
+		ImGui::TreePop();
+	}
+
 	ImGui::Checkbox(T(TKEY("enable_verbose_json_logging"), "Enable verbose json logging"), &enableVerboseJsonLogging);
 }
 
@@ -422,6 +468,20 @@ void TruePBR::SetupResources()
 	SetupMaterialObjectData();
 }
 
+void TruePBR::PostSetupResources()
+{
+	const std::filesystem::path path = L"Data/textures/CommunityShaders/TruePBR/OpenPBRBRDF.dds";
+	winrt::com_ptr<ID3D11Texture2D> texture;
+	if (FAILED(Util::LoadTextureFromFile(globals::d3d::device, path, texture.put(), brdfLut.put()))) {
+		brdfLut = nullptr;
+		logger::warn("TruePBR: Could not load {}; using analytic BRDF approximations", path.string());
+		return;
+	}
+
+	Util::SetResourceName(texture.get(), "TruePBR::BRDF");
+	Util::SetResourceName(brdfLut.get(), "TruePBR::BRDF SRV");
+}
+
 void TruePBR::Prepass()
 {
 	SetupDefaultPBRLandTextureSet();
@@ -431,6 +491,13 @@ void TruePBR::Prepass()
 		SetupGlintsTexture();
 	ID3D11ShaderResourceView* srv = glintsNoiseTexture->srv.get();
 	context->PSSetShaderResources(20, 1, &srv);
+	ReflectionsPrepass();
+}
+
+void TruePBR::ReflectionsPrepass()
+{
+	auto srv = brdfLut.get();
+	globals::d3d::context->PSSetShaderResources(104, 1, &srv);
 }
 
 void TruePBR::SetupGlintsTexture()
@@ -871,18 +938,23 @@ struct BSLightingShaderProperty_PostLinkObject
 	static void thunk(RE::BSLightingShaderProperty* property, RE::NiStream& stream)
 	{
 		func(property, stream);
-		if (!IsPBRShaderProperty(property)) {
+		if (!IsPBRShaderProperty(property) || property->material->GetFeature() != RE::BSShaderMaterial::Feature::kDefault) {
 			return;
 		}
 
 		const auto thinSurfaceParameters = GetNifFloats(property, "PBRThinSurface", 4, stream);
 		const auto fuzzParameters = GetNifFloats(property, "PBRFuzz", 2, stream);
-		if (thinSurfaceParameters.empty() && fuzzParameters.empty()) {
+		const auto* anisoExtra = property->GetExtraData("PBRAniso");
+		if (thinSurfaceParameters.empty() && fuzzParameters.empty() && !anisoExtra) {
 			return;
 		}
 
 		auto* material = static_cast<BSLightingShaderMaterialPBR*>(property->material);
-		if (material->pbrFlags.any(PBRFlags::TwoLayer, PBRFlags::HairMarschner)) {
+		if (material->pbrFlags.any(PBRFlags::HairMarschner)) {
+			return;
+		}
+		const bool allowThinSurfaceAndFuzz = !material->pbrFlags.any(PBRFlags::TwoLayer);
+		if (!allowThinSurfaceAndFuzz && !anisoExtra) {
 			return;
 		}
 
@@ -894,18 +966,26 @@ struct BSLightingShaderProperty_PostLinkObject
 		}
 
 		bool applied = false;
-		if (!thinSurfaceParameters.empty()) {
+		if (allowThinSurfaceAndFuzz && !thinSurfaceParameters.empty()) {
 			if (source.ApplyNifThinSurfaceParameters(thinSurfaceParameters)) {
 				applied = true;
 			} else {
 				logger::warn("[TruePBR] {} has non-finite PBRThinSurface parameters", stream.inputFilePath);
 			}
 		}
-		if (!fuzzParameters.empty()) {
+		if (allowThinSurfaceAndFuzz && !fuzzParameters.empty()) {
 			if (source.ApplyNifFuzzParameters(fuzzParameters)) {
 				applied = true;
 			} else {
 				logger::warn("[TruePBR] {} has invalid PBRFuzz values, expected finite roughness and 0 or 1", stream.inputFilePath);
+			}
+		}
+		if (anisoExtra) {
+			const auto* maps = netimmerse_cast<const RE::NiIntegerExtraData*>(anisoExtra);
+			if (maps && source.ApplyNifAnisoMaps(static_cast<uint32_t>(maps->value))) {
+				applied = true;
+			} else {
+				logger::warn("[TruePBR] {} has invalid PBRAniso extra data, expected an integer map mask from 0 to 7", stream.inputFilePath);
 			}
 		}
 
@@ -996,17 +1076,6 @@ static bool HasDisplacementTexture(const BSLightingShaderMaterialPBR* material)
 {
 	return material->displacementTexture != nullptr &&
 	       material->displacementTexture != globals::game::graphicsState->GetRuntimeData().defaultTextureBlack;
-}
-
-/** @brief True when slot 4 green is explicitly enabled and its texture is available. */
-static bool HasFuzzRoughnessTexture(const BSLightingShaderMaterialPBR* material)
-{
-	if (!material->fuzzRoughnessTexture || material->displacementTexture == globals::game::graphicsState->GetRuntimeData().defaultTextureBlack) {
-		return false;
-	}
-
-	const auto* texture = material->displacementTexture.get();
-	return texture != nullptr && texture->rendererTexture != nullptr && texture->rendererTexture->resourceView != nullptr;
 }
 
 bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::BSLightingShaderMaterialBase const* material)
@@ -1129,6 +1198,22 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 			shadowState->SetPSTextureFilterMode(5, RE::BSGraphics::TextureFilterMode::kAnisotropic);
 
 			stl::enumeration<PBRShaderFlags> shaderFlags;
+			const auto* roughnessMap = pbrMaterial->roughnessTexture.get();
+			const auto& graphicsData = graphicsState->GetRuntimeData();
+			const bool hasPackedRoughness = roughnessMap && roughnessMap != graphicsData.defaultTextureBlack.get() && roughnessMap != graphicsData.defaultTextureWhite.get() &&
+			                                roughnessMap->rendererTexture && roughnessMap->rendererTexture->resourceView;
+			if (hasPackedRoughness) {
+				shadowState->SetPSTexture(7, roughnessMap->rendererTexture);
+				if (pbrMaterial->pbrFlags.any(PBRFlags::SpecularRoughnessTexture)) {
+					shaderFlags.set(PBRShaderFlags::HasSpecRoughnessMap);
+				}
+				if (pbrMaterial->pbrFlags.any(PBRFlags::SpecularAnisotropyTexture)) {
+					shaderFlags.set(PBRShaderFlags::HasAnisotropyMap);
+				}
+				if (pbrMaterial->pbrFlags.any(PBRFlags::SpecularAnisotropyAngleTexture)) {
+					shaderFlags.set(PBRShaderFlags::HasAnisotropyAngleMap);
+				}
+			}
 			if (!pbrMaterial->pbrFlags.any(PBRFlags::TwoLayer, PBRFlags::HairMarschner)) {
 				if (pbrMaterial->pbrFlags.any(PBRFlags::ThinSurface)) {
 					shaderFlags.set(PBRShaderFlags::ThinSurface);
@@ -1178,6 +1263,9 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 				}
 				if (pbrMaterial->pbrFlags.any(PBRFlags::Fuzz)) {
 					shaderFlags.set(PBRShaderFlags::Fuzz);
+					if (pbrMaterial->fuzzRoughnessTexture && hasPackedRoughness) {
+						shaderFlags.set(PBRShaderFlags::HasFuzzRoughnessMap);
+					}
 
 					std::array<float, 4> PBRParams3;
 					PBRParams3[0] = pbrMaterial->GetFuzzColor().red;
@@ -1217,10 +1305,10 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 				PBRProjectedUVParams1[3] = pbrMaterial->GetFuzzRoughness();
 				shadowState->SetPSConstant(PBRProjectedUVParams1, RE::BSGraphics::ConstantGroupLevel::PerMaterial, lightingPSConstants.MaterialObjectRGBScale);
 
-				std::array<float, 4> PBRProjectedUVParams2;
-				PBRProjectedUVParams2[0] = pbrMaterial->GetProjectedMaterialRoughness();
-				PBRProjectedUVParams2[1] = pbrMaterial->GetProjectedMaterialSpecularLevel();
-				shadowState->SetPSConstant(PBRProjectedUVParams2, RE::BSGraphics::ConstantGroupLevel::PerMaterial, lightingPSConstants.ParallaxOccData);
+				const std::array<float, 4> PBRRoughnessParams = {
+					pbrMaterial->GetProjectedMaterialRoughness(), pbrMaterial->GetProjectedMaterialSpecularLevel(), pbrMaterial->baseDiffuseRoughness, 0.f
+				};
+				shadowState->SetPSConstant(PBRRoughnessParams, RE::BSGraphics::ConstantGroupLevel::PerMaterial, lightingPSConstants.ParallaxOccData);
 			}
 
 			const bool hasEmissive = pbrMaterial->emissiveTexture != nullptr && pbrMaterial->emissiveTexture != graphicsState->GetRuntimeData().defaultTextureBlack;
@@ -1256,10 +1344,6 @@ bool TruePBR::BSLightingShader_SetupMaterial(RE::BSLightingShader* shader, RE::B
 				shadowState->SetPSTextureFilterMode(9, RE::BSGraphics::TextureFilterMode::kAnisotropic);
 
 				shaderFlags.set(PBRShaderFlags::HasFeaturesTexture1);
-			}
-
-			if (shaderFlags.any(PBRShaderFlags::Fuzz) && HasFuzzRoughnessTexture(pbrMaterial)) {
-				shaderFlags.set(PBRShaderFlags::HasFuzzRoughnessTexture);
 			}
 
 			{

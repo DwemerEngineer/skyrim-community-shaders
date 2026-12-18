@@ -498,6 +498,7 @@ Texture2D<float4> TexParallaxSampler : register(t4);
 #		endif
 #		if defined(TRUE_PBR)
 Texture2D<float4> TexRMAOSSampler : register(t5);
+Texture2D<float4> TexPBRRoughness : register(t7);
 #		endif
 
 Texture2D<float4> TexGlowSampler : register(t6);
@@ -1573,6 +1574,9 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	normal = normalColor;
 #		if defined(TRUE_PBR)
 	MESH_TV_SAMPLE_BIAS(rawRMAOS, TexRMAOSSampler, SampRMAOSSampler, diffuseUv);
+#			if !defined(LODLANDSCAPE)
+	const float diffuseRoughnessFromRMAOS = rawRMAOS.r;
+#			endif
 	rawRMAOS *= float4(PBRParams1.x, 1, 1, PBRParams1.z);
 	if ((PBRFlags & PBR::Flags::Glint) != 0) {
 		glintParameters = MultiLayerParallaxData;
@@ -2076,14 +2080,48 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #	if defined(TRUE_PBR)
 	material.Noise = screenNoise;
 
-	material.Roughness = clamp(rawRMAOS.x, PBR::Constants::MinRoughness, PBR::Constants::MaxRoughness);
+	const float legacyRoughness = clamp(rawRMAOS.x, PBR::Constants::MinRoughness, PBR::Constants::MaxRoughness);
+	float specularRoughness = rawRMAOS.x;
+	material.DiffuseRoughness = legacyRoughness;
+#		if !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
+	const uint packedMapFlags = PBR::Flags::HasSpecRoughnessMap | PBR::Flags::HasFuzzRoughnessMap |
+	                            PBR::Flags::HasAnisotropyMap | PBR::Flags::HasAnisotropyAngleMap;
+	float4 packedRoughness = 0.0f;
+	[branch] if ((PBRFlags & packedMapFlags) != 0)
+	{
+		MESH_TV_SAMPLE_BIAS(packedRoughness, TexPBRRoughness, SampRMAOSSampler, diffuseUv);
+	}
+	const bool hasSpecRoughnessMap = (PBRFlags & PBR::Flags::HasSpecRoughnessMap) != 0;
+	const bool overrideDiffuseRoughness = ParallaxOccData.z >= 0.0f;
+	if (hasSpecRoughnessMap || overrideDiffuseRoughness) {
+		// With separate roughness inputs, the specular scale only affects the specular lobe.
+		material.DiffuseRoughness = saturate(overrideDiffuseRoughness ? ParallaxOccData.z : diffuseRoughnessFromRMAOS);
+#			if defined(PROJECTED_UV)
+		material.DiffuseRoughness = lerp(material.DiffuseRoughness, saturate(ParallaxOccData.x), projectedMaterialWeight);
+#			endif
+	}
+	if (hasSpecRoughnessMap) {
+		specularRoughness = packedRoughness.g * PBRParams1.x;
+#			if defined(PROJECTED_UV)
+		specularRoughness = lerp(specularRoughness, ParallaxOccData.x, projectedMaterialWeight);
+#			endif
+	} else if (overrideDiffuseRoughness) {
+		specularRoughness = material.DiffuseRoughness;
+	}
+#		endif
+	material.Roughness = clamp(specularRoughness, PBR::Constants::MinRoughness, PBR::Constants::MaxRoughness);
 	material.ThinSurfaceSpecularWeight = 1.0f;
 	if (isThinSurface) {
 		material.ThinSurfaceSpecularWeight = saturate(frontFace ? LightingEffectParams.y : LightingEffectParams.z);
-		material.Roughness = clamp(rawRMAOS.x * (frontFace ? 1.0f : LightingEffectParams.w), PBR::Constants::MinRoughness, PBR::Constants::MaxRoughness);
+		material.Roughness = clamp(specularRoughness * (frontFace ? 1.0f : LightingEffectParams.w), PBR::Constants::MinRoughness, PBR::Constants::MaxRoughness);
 	}
-	if (foliageNormals)
+	if (foliageNormals) {
 		material.Roughness = PBR::FilterFoliageRoughness(material.Roughness, ddx(worldNormal), ddy(worldNormal));
+#		if !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
+		if (!hasSpecRoughnessMap && !overrideDiffuseRoughness)
+#		endif
+			material.DiffuseRoughness = material.Roughness;
+	}
 	material.Metallic = saturate(rawRMAOS.y);
 	material.AO = rawRMAOS.z;
 
@@ -2102,8 +2140,45 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	pbrVertexColor = Color::LinearSRGBToWorking(pbrVertexColor);
 
 	baseColor.xyz = Color::PBRMaterialToLinear(baseColor.xyz) * pbrVertexColor;
+	const bool overrideSpecularInputs = OpenPBR::UseInputOverrides();
+	const bool overrideAnisotropy = overrideSpecularInputs && SharedData::truePBRSettings.SpecularAnisotropy >= 0.0f;
+	material.AnisotropyRotation = float2(1.0f, 0.0f);
+	[branch] if (overrideSpecularInputs)
+	{
+		float3 multiplier = 1.0f;
+		if (any(SharedData::truePBRSettings.BaseColor != 1.0f))
+			multiplier = Color::LinearSRGBToWorking(saturate(SharedData::truePBRSettings.BaseColor));
+		baseColor.xyz *= multiplier * saturate(SharedData::truePBRSettings.BaseWeight);
+		if (SharedData::truePBRSettings.BaseMetalness >= 0.0f)
+			material.Metallic = saturate(SharedData::truePBRSettings.BaseMetalness);
+		if (SharedData::truePBRSettings.SpecularRoughness >= 0.0f)
+			material.Roughness = clamp(SharedData::truePBRSettings.SpecularRoughness, PBR::Constants::MinRoughness, PBR::Constants::MaxRoughness);
+		if (overrideAnisotropy)
+			material.SpecularAnisotropy = saturate(SharedData::truePBRSettings.SpecularAnisotropy);
+		if (SharedData::truePBRSettings.SpecularIOR >= 0.0f)
+			rawRMAOS.w = PBR::IORToF0(max(SharedData::truePBRSettings.SpecularIOR, EPSILON_DIVISION));
+		rawRMAOS.w = saturate(rawRMAOS.w * max(SharedData::truePBRSettings.SpecularWeight, 0.0f));
+	}
+#		if !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
+	const bool hasFuzzRoughnessMap = (PBRFlags & PBR::Flags::HasFuzzRoughnessMap) != 0;
+	const bool supportsAnisotropy = !isThinSurface && (PBRFlags & PBR::Flags::HairMarschner) == 0;
+	const bool useAnisotropyMap = supportsAnisotropy && (PBRFlags & PBR::Flags::HasAnisotropyMap) != 0 && !overrideAnisotropy;
+	if (useAnisotropyMap)
+		material.SpecularAnisotropy = saturate(packedRoughness.b);
+	[branch] if (supportsAnisotropy && (PBRFlags & PBR::Flags::HasAnisotropyAngleMap) != 0 && material.SpecularAnisotropy > 0.0f)
+	{
+		float angle = frac(saturate(packedRoughness.a)) * Math::TAU;
+		// Follow the texture frame's handedness on mirrored UV islands.
+		if (dot(cross(tbnTr[2], tbnTr[0]), tbnTr[1]) < 0.0f)
+			angle = -angle;
+		sincos(angle, material.AnisotropyRotation.y, material.AnisotropyRotation.x);
+	}
+#		endif
 	material.F0 = lerp(rawRMAOS.w, baseColor.xyz, material.Metallic);
+	material.DielectricF0 = saturate(rawRMAOS.w);
+	material.MetalF0 = saturate(baseColor.xyz);
 	baseColor.xyz = Color::LinearToPBRMaterial(baseColor.xyz);
+	material.UnweightedBaseColor = baseColor.xyz;
 
 	material.GlintScreenSpaceScale = max(1, glintParameters.x);
 	material.GlintLogMicrofacetDensity = clamp(PBR::Constants::MaxGlintDensity - glintParameters.y, PBR::Constants::MinGlintDensity, PBR::Constants::MaxGlintDensity);
@@ -2168,16 +2243,14 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	{
 		material.FuzzColor = Color::LinearSRGBToWorking(MultiLayerParallaxData.xyz);
 		material.FuzzWeight = MultiLayerParallaxData.w;
-		material.FuzzRoughness = MaterialObjectRGBScale.w;
+		float fuzzRoughness = MaterialObjectRGBScale.w;
+		float fuzzRoughnessScale = fuzzRoughness < 0.0f ? 1.0f : fuzzRoughness;
+		material.FuzzRoughness = hasFuzzRoughnessMap ? packedRoughness.r * fuzzRoughnessScale : fuzzRoughness;
 		[branch] if ((PBRFlags & PBR::Flags::HasFeatureTexture1) != 0)
 		{
 			float4 sampledFuzzProperties = TexBackLightSampler.Sample(SampBackLightSampler, uv);
 			material.FuzzColor *= Color::LinearSRGBToWorking(sampledFuzzProperties.xyz);
 			material.FuzzWeight *= sampledFuzzProperties.w;
-		}
-		[branch] if ((PBRFlags & PBR::Flags::HasFuzzRoughnessTexture) != 0)
-		{
-			material.FuzzRoughness = TexParallaxSampler.Sample(SampParallaxSampler, uv).g;
 		}
 		material.FuzzWeight = lerp(material.FuzzWeight, 0, projectedMaterialWeight);
 	}
@@ -2580,6 +2653,21 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	float directNdotV = dot(dirLightContext.worldNormal, dirLightContext.viewDir);
 	if (!isThinSurface)
 		material.DirectSpecularEnergyCompensation = BRDF::GGXEnergyCompensation(material.Roughness, PBR::GetDirectSpecularNdotV(directNdotV), material.F0);
+	[branch] if (!isThinSurface && PBR::UseOpenPBRBase())
+		material.BaseSpecular = PBR::CreateBaseSpecularLobes(material, PBR::GetDirectSpecularNdotV(directNdotV));
+	[branch] if (SharedData::truePBRSettings.OpenPBRSpecular != 0)
+	{
+		// The view and normals are shared by all direct lights.
+		[branch] if (isThinSurface)
+			material.LayerSpecular = OpenPBR::DielectricEnergy(material.F0, material.Roughness, saturate(abs(directNdotV)));
+#		if !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
+		else if ((PBRFlags & PBR::Flags::TwoLayer) != 0)
+		{
+			float coatNdotV = (PBRFlags & PBR::Flags::CoatNormal) != 0 ? dot(dirLightContext.coatWorldNormal, dirLightContext.coatViewDir) : directNdotV;
+			material.LayerSpecular = OpenPBR::DielectricEnergy(material.CoatF0, material.CoatRoughness, saturate(abs(coatNdotV) + EPSILON_DOT_CLAMP));
+		}
+#		endif
+	}
 	float directFuzzNdotV = clamp(abs(directNdotV), isThinSurface ? 0.0f : EPSILON_DOT_CLAMP, 1.0f);
 	material.Fuzz = PBR::CreateFuzzLayer(material, directFuzzNdotV);
 	PBR::CacheFuzzLTC(material.Fuzz, dirLightContext.worldNormal, dirLightContext.viewDir, directFuzzNdotV);
@@ -2975,6 +3063,10 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	porosity = lerp(porosity, 0.0, saturate(sqrt(envMask)));
 #			endif
 	WetnessEffects::ApplySurfaceWetnessAlbedo(material.BaseColor, wetnessState, porosity);
+#			if defined(TRUE_PBR)
+	[branch] if (SharedData::truePBRSettings.OpenPBRMetalnessMixing != 0)
+		WetnessEffects::ApplySurfaceWetnessAlbedo(material.UnweightedBaseColor, wetnessState, porosity);
+#			endif
 #		endif
 #	endif
 
@@ -3108,6 +3200,18 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 	Skylighting::ApplySkylighting(color.xyz, directionalAmbientColor, skylightingAlbedo, skylightingDiffuse);
 #	endif
 
+#	if defined(TRUE_PBR)
+	// Diffuse-only BRDF comparison that keeps the diffuse lobe's existing energy weighting.
+	[branch] if (SharedData::truePBRSettings.EnableSpecular == 0)
+	{
+		specularColor = 0.0;
+		indirectLobeWeights.specular = 0.0;
+#		if defined(WETNESS_EFFECTS)
+		wetnessReflectance = 0.0;
+#		endif
+	}
+#	endif
+
 #	if !defined(DEFERRED)
 	color.xyz = ColorManagement::SceneToLinear(color.xyz);
 	color.xyz += specularColor;
@@ -3115,6 +3219,10 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 #		if defined(TRUE_PBR)
 	if (thinSurfaceNormals)
 		specularNormal = PBR::GetThinSurfaceNormal(specularNormal, viewDirection);
+#			if defined(DYNAMIC_CUBEMAPS)
+	if (material.SpecularAnisotropy > 0.0f)
+		specularNormal = PBR::GetAnisotropicReflectionNormal(specularNormal, viewDirection, tbnTr[0], material);
+#			endif
 #		endif
 
 	if (any(indirectLobeWeights.specular > 0)
@@ -3402,7 +3510,20 @@ PS_OUTPUT main(PS_INPUT input, bool frontFace : SV_IsFrontFace)
 
 	// Stored as 1 - vertexAO so the cleared default (0) means no occlusion
 	// for pixels that do not write to this RT (sky, water, grass, effects).
-	psout.Masks2 = float4(1.0 - vertexAO, 0, 0, psout.Diffuse.w);
+	float2 reflectionNormalOct = 0.0f;
+#		if defined(TRUE_PBR) && defined(DYNAMIC_CUBEMAPS)
+	[branch] if (material.SpecularAnisotropy > 0.0f && psout.Diffuse.w >= 1.0f && any(indirectLobeWeights.specular > 0.0f)
+#			if defined(WETNESS_EFFECTS)
+				 && waterRoughnessSpecular >= 1.0f
+#			endif
+				 && !(Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::AdditiveLighting))
+	{
+		const float3 reflectionNormal = PBR::GetAnisotropicReflectionNormal(worldNormal, viewDirection, tbnTr[0], material);
+		reflectionNormalOct = GBuffer::EncodeNormal(normalize(FrameBuffer::WorldToView(reflectionNormal, false)));
+		reflectionNormalOct.x = max(reflectionNormalOct.x, 1.0f / 65535.0f);
+	}
+#		endif
+	psout.Masks2 = float4(1.0 - vertexAO, reflectionNormalOct, psout.Diffuse.w);
 
 	// Additive layers (e.g. weapon blood sheen) only add light, so keep the normals and glossiness beneath them
 	const bool additiveLighting = Permutation::ExtraShaderDescriptor & Permutation::ExtraFlags::AdditiveLighting;

@@ -488,7 +488,22 @@ namespace SharedData
 		float VertexAOStrength;
 		uint EnableMicroShadows;
 		float MicroShadowStrength;
-		uint pad;
+		uint UseOrenIbarFast;
+		uint EnableSpecular;
+		uint PreserveDiffuseColor;
+		uint OpenPBRMetalnessMixing;
+		uint OpenPBRSpecular;
+		uint OpenPBRMetalBRDF;
+		uint OverrideSpecularInputs;
+		float BaseWeight;
+		float BaseMetalness;
+		float3 BaseColor;
+		float SpecularWeight;
+		float3 SpecularColor;
+		float SpecularRoughness;
+		float SpecularIOR;
+		float SpecularAnisotropy;
+		uint2 pad;
 	};
 
 	struct SkinData

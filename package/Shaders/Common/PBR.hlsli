@@ -12,21 +12,149 @@
 
 namespace PBR
 {
+#if defined(TRUE_PBR)
+	float3 GetSpecularAnisotropyTangent(float3 N, float3 meshTangent, float2 rotation)
+	{
+		float3 tangent = meshTangent - N * dot(meshTangent, N);
+		if (dot(tangent, tangent) < EPSILON_DIVISION)
+			tangent = cross(N, abs(N.z) < 0.999f ? float3(0, 0, 1) : float3(0, 1, 0));
+		tangent = normalize(tangent);
+		return tangent * rotation.x + cross(N, tangent) * rotation.y;
+	}
+
+	float GetAnisotropicAlphaT(float roughness, float anisotropy)
+	{
+		float aspect = 1.0f - anisotropy;
+		return roughness * roughness * sqrt(2.0f / (1.0f + aspect * aspect));
+	}
+
+	float3 GetAnisotropicReflectionNormal(float3 N, float3 V, float3 meshTangent, MaterialProperties material)
+	{
+		// Babylon.js bent normal, with a blend weighted by OpenPBR's broad-axis slope.
+		const float3 T = GetSpecularAnisotropyTangent(N, meshTangent, material.AnisotropyRotation);
+		const float3 B = cross(N, T);
+		const float3 projectedView = V - B * dot(V, B);
+		const float projectionLengthSq = dot(projectedView, projectedView);
+		// Keep some variation along the broad axis even at maximum anisotropy.
+		float amount = min(4.0f * GetAnisotropicAlphaT(material.Roughness, material.SpecularAnisotropy) * material.SpecularAnisotropy, 0.75f);
+		if (projectionLengthSq <= EPSILON_DIVISION || dot(N, V) <= 0.0f)
+			amount = 0.0f;
+		return normalize(lerp(N, projectedView * rsqrt(max(projectionLengthSq, EPSILON_DIVISION)), amount));
+	}
+
+	bool UseOpenPBRBase()
+	{
+		return SharedData::truePBRSettings.OpenPBRMetalnessMixing != 0 ||
+		       SharedData::truePBRSettings.OpenPBRSpecular != 0 || SharedData::truePBRSettings.OpenPBRMetalBRDF != 0 || OpenPBR::UseInputOverrides();
+	}
+
+	uint DielectricSpecularModel()
+	{
+		return SharedData::truePBRSettings.OpenPBRSpecular != 0 ? OpenPBR::Dielectric : OpenPBR::Legacy;
+	}
+
+	uint MetalSpecularModel(MaterialProperties material)
+	{
+		return SharedData::truePBRSettings.OpenPBRMetalBRDF != 0 && material.Metallic > 0.0f ? OpenPBR::Metal : OpenPBR::Legacy;
+	}
+
+	OpenPBR::BaseLobes CreateBaseSpecularLobes(MaterialProperties material, float NdotV)
+	{
+		OpenPBR::BaseLobes lobes = (OpenPBR::BaseLobes)0;
+		lobes.NdotV = NdotV;
+		bool separate = SharedData::truePBRSettings.OpenPBRMetalnessMixing != 0;
+		lobes.dielectricF0 = separate ? material.DielectricF0.xxx : material.F0;
+		lobes.metalF0 = separate ? material.MetalF0 : material.F0;
+		uint dielectricModel = DielectricSpecularModel();
+		uint metalModel = MetalSpecularModel(material);
+		[branch] if (dielectricModel == OpenPBR::Dielectric)
+		{
+			float signIOR = OpenPBR::UseInputOverrides() && SharedData::truePBRSettings.SpecularIOR >= 0.0f && SharedData::truePBRSettings.SpecularIOR < 1.0f ? -1.0f : 1.0f;
+			lobes.dielectricInverseIOR = OpenPBR::InverseIORFromF0(lobes.dielectricF0, signIOR);
+		}
+		float3 lookup = 0.0f;
+		[branch] if (dielectricModel != OpenPBR::Legacy || metalModel != OpenPBR::Legacy)
+			lookup = OpenPBR::SampleSpecularBrdfLut(material.Roughness, NdotV);
+		OpenPBR::LobeEnergy dielectric = OpenPBR::SpecularEnergy(lobes.dielectricF0, material.Roughness, NdotV, dielectricModel, lookup);
+		OpenPBR::LobeEnergy metal = OpenPBR::SpecularEnergy(lobes.metalF0, material.Roughness, NdotV, metalModel, lookup);
+		lobes.dielectricCompensation = dielectric.compensation;
+		lobes.metalCompensation = metal.compensation;
+		float3 dielectricAlbedo = dielectric.albedo * OpenPBR::DielectricPresence();
+		float3 metalAlbedo = metal.albedo * OpenPBR::MetalWeight();
+		lobes.diffuseThroughput = 1.0f - (separate ? dielectricAlbedo : lerp(dielectricAlbedo, metalAlbedo, material.Metallic));
+		lobes.specularAlbedo = lerp(dielectricAlbedo * OpenPBR::SpecularColor(), metalAlbedo, material.Metallic);
+		return lobes;
+	}
+
+	float3 BaseSpecularFactor(MaterialProperties material, float NdotL, float NdotV, float VdotH, float smithVisibility)
+	{
+		uint dielectricModel = DielectricSpecularModel();
+		uint metalModel = MetalSpecularModel(material);
+		[branch] if (smithVisibility < 0.0f && (dielectricModel != OpenPBR::Legacy || metalModel != OpenPBR::Legacy))
+			smithVisibility = BRDF::Vis_SmithJoint(material.Roughness, NdotV, NdotL);
+		float3 dielectric = OpenPBR::SpecularFactor(material.BaseSpecular.dielectricF0, material.Roughness, NdotL, NdotV, VdotH, dielectricModel, material.BaseSpecular.dielectricCompensation,
+			material.BaseSpecular.dielectricInverseIOR, smithVisibility);
+		float3 metal = OpenPBR::SpecularFactor(material.BaseSpecular.metalF0, material.Roughness, NdotL, NdotV, VdotH, metalModel, material.BaseSpecular.metalCompensation,
+			-1.0f.xxx, smithVisibility);
+		dielectric *= OpenPBR::SpecularColor() * OpenPBR::DielectricPresence();
+		metal *= OpenPBR::MetalWeight();
+		return lerp(dielectric, metal, material.Metallic);
+	}
+#endif
+
+	float GetDiffuseRoughness(MaterialProperties material)
+	{
+#if defined(TRUE_PBR)
+		return material.DiffuseRoughness;
+#else
+		return material.Roughness;
+#endif
+	}
+
+	// Uniform per-frame switch: both models keep the same specular layering and input conventions.
+	float3 DiffuseBRDFFactor(float NdotL, float NdotV, float VdotL, float roughness, float3 materialColor)
+	{
+		float3 factor = max(NdotL, EPSILON_DOT_CLAMP);
+		[branch] if (SharedData::truePBRSettings.UseOrenIbarFast != 0)
+		{
+			[branch] if (SharedData::truePBRSettings.PreserveDiffuseColor != 0)
+			{
+				factor = BRDF::OrenIbarFast(NdotL, NdotV, VdotL, roughness);
+			}
+			else
+			{
+				float3 albedo = saturate(Color::PBRMaterialToLinear(materialColor));
+				factor = BRDF::OrenIbarFast(NdotL, NdotV, VdotL, roughness, albedo);
+			}
+		}
+		return factor;
+	}
+
+	float3 DiffuseLobeWeight(float NdotV, float roughness, float3 materialColor)
+	{
+		float3 weight = materialColor;
+		[branch] if (SharedData::truePBRSettings.UseOrenIbarFast != 0 && SharedData::truePBRSettings.PreserveDiffuseColor == 0)
+		{
+			float3 albedo = saturate(Color::PBRMaterialToLinear(materialColor));
+			weight = Color::LinearToPBRMaterial(BRDF::OrenIbarFastDirectionalAlbedo(NdotV, roughness, albedo));
+		}
+		return weight;
+	}
+
 #if defined(GLINT)
 	float3 SpecularMicrofacetWithGlint(float noise, float roughness, float3 F0, float NdotL, float NdotV, float NdotH, float VdotH, float3 glintH,
 		float logDensity, float microfacetRoughness, float densityRandomization, Glints::GlintCachedVars glintCache,
-		out float3 F)
+		out float3 F, out float D)
 	{
-		float D = BRDF::D_GGX(roughness, NdotH);
+		D = BRDF::D_GGX(roughness, NdotH);
 		[branch] if (logDensity > 1.1)
 		{
 			float D_max = BRDF::D_GGX(roughness, 1);
 			D = Glints::SampleGlints2023NDF(noise, logDensity, microfacetRoughness, densityRandomization, glintCache, glintH, D, D_max).x;
 		}
-		float G = BRDF::Vis_SmithJointApprox(roughness, NdotV, NdotL);
 		F = BRDF::F_Schlick(F0, VdotH);
 
-		return D * G * F;
+		return SpecularMicrofacetWithFresnel(D, roughness, NdotL, NdotV, F);
 	}
 #endif
 
@@ -126,11 +254,19 @@ namespace PBR
 		FuzzLayer fuzz = (FuzzLayer)0;
 		fuzz.specularThroughput = 1.0f;
 
-		[branch] if (enabled && (PBRFlags & Flags::Fuzz) != 0)
+		float weight = saturate(material.FuzzWeight);
+		[branch] if (enabled && (PBRFlags & Flags::Fuzz) != 0 && weight > 0.0f)
 		{
 			fuzz.roughness = clamp(material.FuzzRoughness >= 0.0f ? material.FuzzRoughness : material.Roughness, 0.01f, 1.0f);
-			fuzz.weight = saturate(material.FuzzWeight);
-			fuzz.weightedAlbedo = saturate(fuzz.weight * FuzzDirectionalAlbedo(NdotV, fuzz.roughness));
+			fuzz.weight = weight;
+			float3 ltc = 0.0f;
+			[branch] if (material.FuzzRoughness >= 0.0f)
+				ltc = OpenPBR::SampleFuzzLtc(fuzz.roughness, NdotV);
+			[branch] if (ltc.x <= 0.0f)
+				ltc.z = FuzzDirectionalAlbedo(NdotV, fuzz.roughness);
+			fuzz.weightedAlbedo = saturate(fuzz.weight * ltc.z);
+			fuzz.ltc.aInv = ltc.x;
+			fuzz.ltc.bInv = ltc.y;
 			fuzz.color = saturate(material.FuzzColor);
 			// Without a fuzz roughness (legacy materials) the fuzz mask replaces substrate specular, as the old sheen did.
 			fuzz.specularThroughput = material.FuzzRoughness < 0.0f ? 1.0f - fuzz.weight : 1.0f - fuzz.weightedAlbedo;
@@ -146,7 +282,7 @@ namespace PBR
 	void CacheFuzzLTC(inout FuzzLayer fuzz, float3 N, float3 V, float NdotV)
 	{
 		[branch] if (fuzz.weightedAlbedo > 0.0f)
-			fuzz.ltc = CreateFuzzLTC(V, GetThinSurfaceNormal(N, V), max(NdotV, EPSILON_DOT_CLAMP), fuzz.roughness);
+			fuzz.ltc = CreateFuzzLTC(V, GetThinSurfaceNormal(N, V), max(NdotV, EPSILON_DOT_CLAMP), fuzz.roughness, float2(fuzz.ltc.aInv, fuzz.ltc.bInv));
 	}
 
 	struct ThinSurface
@@ -155,9 +291,10 @@ namespace PBR
 		float3 frontTransmissionAlbedo;
 		float3 backTransmissionAlbedo;
 		float3 specularAlbedo;
+		float3 specularCompensation;
 	};
 
-	ThinSurface CreateThinSurface(MaterialProperties material, float NdotV, bool doSpecular, bool reflectionIncludesBaseColor = true)
+	ThinSurface CreateThinSurface(MaterialProperties material, float NdotV, bool doSpecular, bool reflectionIncludesBaseColor = true, bool useDirectEnergy = false)
 	{
 		ThinSurface surface = (ThinSurface)0;
 		surface.reflectionAlbedo = reflectionIncludesBaseColor ? saturate(material.BaseColor) : 1.0f;
@@ -173,6 +310,14 @@ namespace PBR
 		[branch] if (doSpecular)
 		{
 			surface.specularAlbedo = saturate(material.ThinSurfaceSpecularWeight) * saturate(SpecularDirectionalAlbedo(material.F0, material.Roughness, NdotV));
+			[branch] if (SharedData::truePBRSettings.OpenPBRSpecular != 0)
+			{
+				OpenPBR::LobeEnergy energy = material.LayerSpecular;
+				[branch] if (!useDirectEnergy)
+					energy = OpenPBR::DielectricEnergy(material.F0, material.Roughness, NdotV);
+				surface.specularAlbedo = saturate(material.ThinSurfaceSpecularWeight) * energy.albedo;
+				surface.specularCompensation = energy.compensation;
+			}
 		}
 
 		return surface;
@@ -223,8 +368,13 @@ namespace PBR
 			D *= LightDisk::GGXNormalization(material.Roughness, context.lightDisk);
 			float visibility = BRDF::Vis_SmithJoint(material.Roughness, NdotV, max(specularNdotL, EPSILON_DOT_CLAMP));
 			float3 F = BRDF::F_Schlick(material.F0, VdotH);
+			float3 specularFactor = visibility * F;
+			[branch] if (SharedData::truePBRSettings.OpenPBRSpecular != 0)
+			{
+				specularFactor = OpenPBR::SpecularFactor(material.F0, material.Roughness, max(specularNdotL, EPSILON_DOT_CLAMP), NdotV, VdotH, OpenPBR::Dielectric, surface.specularCompensation);
+			}
 			float3 detailedLightColor = context.lightColor * context.detailedShadow;
-			lightingOutput.specular = saturate(material.ThinSurfaceSpecularWeight) * D * visibility * F * detailedLightColor * specularNdotL * material.Fuzz.specularThroughput;
+			lightingOutput.specular = saturate(material.ThinSurfaceSpecularWeight) * D * specularFactor * detailedLightColor * specularNdotL * material.Fuzz.specularThroughput;
 			[branch] if (material.Fuzz.weightedAlbedo > 0.0f)
 			{
 				float3 fuzzReflection = FuzzLobe(L, material.Fuzz.ltc, context.lightDisk) * detailedLightColor;
@@ -274,7 +424,7 @@ namespace PBR
 		if (IsThinSurfaceMaterial(PBRFlags)) {
 			float NdotV = saturate(abs(dot(context.worldNormal, context.viewDir)));
 
-			ThinSurface surface = CreateThinSurface(material, NdotV, true, false);
+			ThinSurface surface = CreateThinSurface(material, NdotV, true, false, true);
 
 			GetDirectLightInputThinSurface(lightingOutput, context, material, surface, true, 0.0f, mul(tbnTr, context.halfVector));
 
@@ -335,21 +485,54 @@ namespace PBR
 			specularNdotL = clamp(dot(N, specularLight), EPSILON_DOT_CLAMP, 1.0f);
 #endif
 			float3 F;  // Fresnel reflectance at current (V,H) angle
+			float D;
+			float smithVisibility = -1.0f;
 #if defined(GLINT)
 			float3 Fr = SpecularMicrofacetWithGlint(material.Noise, material.Roughness, material.F0, max(specularNdotL, EPSILON_DOT_CLAMP), specularNdotV, diskNdotH, diskVdotH, mul(tbnTr, specularH),
-				material.GlintLogMicrofacetDensity, material.GlintMicrofacetRoughness, material.GlintDensityRandomization, material.GlintCache, F);
+				material.GlintLogMicrofacetDensity, material.GlintMicrofacetRoughness, material.GlintDensityRandomization, material.GlintCache, F, D);
 #else
-			float3 Fr = SpecularMicrofacet(material.Roughness, material.F0, max(specularNdotL, EPSILON_DOT_CLAMP), specularNdotV, diskNdotH, diskVdotH, F);
+			D = BRDF::D_GGX(material.Roughness, diskNdotH);
+			F = BRDF::F_Schlick(material.F0, diskVdotH);
+			float3 Fr = SpecularMicrofacetWithFresnel(D, material.Roughness, max(specularNdotL, EPSILON_DOT_CLAMP), specularNdotV, F);
+#endif
+#if defined(TRUE_PBR)
+			// Use the same anisotropy axes for GGX and full Smith visibility.
+			[branch] if (material.SpecularAnisotropy > 0.0f)
+			{
+				float anisotropy = material.SpecularAnisotropy;
+				float alphaX = GetAnisotropicAlphaT(material.Roughness, anisotropy);
+				float alphaY = max((1.0f - anisotropy) * alphaX, 1e-4f);
+				float3 tangent = GetSpecularAnisotropyTangent(N, tbnTr[0], material.AnisotropyRotation);
+				float3 bitangent = cross(N, tangent);
+				[branch] if (DielectricSpecularModel() != OpenPBR::Legacy || MetalSpecularModel(material) != OpenPBR::Legacy)
+					smithVisibility = BRDF::Vis_SmithJointAniso(alphaX, alphaY, max(specularNdotL, EPSILON_DOT_CLAMP), specularNdotV,
+						dot(tangent, specularLight), dot(bitangent, specularLight), dot(tangent, V), dot(bitangent, V));
+				float anisoD = BRDF::D_AnisoGGX(alphaX, alphaY, diskNdotH, dot(tangent, specularH), dot(bitangent, specularH));
+				float isotropicD = BRDF::D_GGX(material.Roughness, diskNdotH);
+				D *= anisoD / max(isotropicD, EPSILON_DIVISION);
+				Fr = SpecularMicrofacetWithFresnel(D, material.Roughness, max(specularNdotL, EPSILON_DOT_CLAMP), specularNdotV, F);
+			}
+#endif
+			Fr *= material.DirectSpecularEnergyCompensation;
+			// OpenPBR albedo scaling: reserve the energy of the compensated GGX lobe.
+			float3 kD = 1.0f - saturate(SpecularDirectionalAlbedo(material.F0, material.Roughness, specularNdotV) * material.DirectSpecularEnergyCompensation);
+			float3 diffuseMaterialColor = material.BaseColor;
+#if defined(TRUE_PBR)
+			[branch] if (UseOpenPBRBase())
+			{
+				Fr = D * BaseSpecularFactor(material, max(specularNdotL, EPSILON_DOT_CLAMP), specularNdotV, diskVdotH, smithVisibility);
+				kD = material.BaseSpecular.diffuseThroughput;
+			}
+			[branch] if (SharedData::truePBRSettings.OpenPBRMetalnessMixing != 0)
+				diffuseMaterialColor = material.UnweightedBaseColor;
 #endif
 			Fr *= LightDisk::GGXNormalization(material.Roughness, context.lightDisk);
-#if defined(TREE_ANIM)
-			float3 kD = 1.0f - saturate(SpecularDirectionalAlbedo(material.F0, material.Roughness, saturate(abs(NdotV))));
-#else
-			float3 kD = 1 - F;
-#endif
 
-			lightingOutput.diffuse += detailedLightColor * max(LightDisk::DiffuseCosine(NdotL, context.lightDisk), EPSILON_DOT_CLAMP) * BRDF::Diffuse_Lambert() * kD;
-			lightingOutput.specular += Fr * material.DirectSpecularEnergyCompensation * detailedLightColor * specularNdotL;
+			// Approximate the finite emitter with its integrated diffuse cosine.
+			float diffuseNdotL = LightDisk::DiffuseCosine(NdotL, context.lightDisk);
+			// Final assembly applies the material color once in either scattering mode.
+			lightingOutput.diffuse += detailedLightColor * DiffuseBRDFFactor(diffuseNdotL, saturate(abs(NdotV)), VdotL, GetDiffuseRoughness(material), diffuseMaterialColor) * BRDF::Diffuse_Lambert() * kD;
+			lightingOutput.specular += Fr * detailedLightColor * specularNdotL;
 
 #if defined(TRUE_PBR) && !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
 #	if !defined(TREE_ANIM)
@@ -365,6 +548,10 @@ namespace PBR
 				float backScatter = saturate(incidentCosine * material.Thickness + (1.0 - material.Thickness)) * 0.5;
 				float subsurface = lerp(backScatter, 1, forwardScatter) * (1.0 - material.Thickness);
 				float3 transmissionKD = 1.0f - saturate(SpecularDirectionalAlbedo(material.F0, material.Roughness, saturate(abs(NdotV))));
+				[branch] if (UseOpenPBRBase())
+					transmissionKD = kD;
+				[branch] if (SharedData::truePBRSettings.OpenPBRMetalnessMixing != 0)
+					transmissionKD *= 1.0f - material.Metallic;
 				lightingOutput.transmission += material.SubsurfaceColor * subsurface * softLightColor * BRDF::Diffuse_Lambert() * transmissionKD;
 			}
 			else
@@ -392,11 +579,17 @@ namespace PBR
 
 				coatFr *= LightDisk::GGXNormalization(material.CoatRoughness, context.lightDisk);
 
-				float3 layerAttenuation = 1 - coatF * material.CoatStrength;
+				float3 coatAlbedo = saturate(SpecularDirectionalAlbedo(material.CoatF0, material.CoatRoughness, coatNdotV));
+				[branch] if (SharedData::truePBRSettings.OpenPBRSpecular != 0)
+				{
+					coatAlbedo = material.LayerSpecular.albedo;
+					coatFr = BRDF::D_GGX(material.CoatRoughness, coatNdotH) * OpenPBR::SpecularFactor(material.CoatF0, material.CoatRoughness, coatNdotL, coatNdotV, coatVdotH, OpenPBR::Dielectric, material.LayerSpecular.compensation) * LightDisk::GGXNormalization(material.CoatRoughness, context.lightDisk);
+				}
+				float3 layerAttenuation = 1 - coatAlbedo * material.CoatStrength;
 				lightingOutput.diffuse *= layerAttenuation;
 				lightingOutput.specular *= layerAttenuation;
 
-				lightingOutput.coatDiffuse += context.coatLightColor * max(coatDiffuseCosine, EPSILON_DOT_CLAMP) * BRDF::Diffuse_Lambert();
+				lightingOutput.coatDiffuse += context.coatLightColor * DiffuseBRDFFactor(coatDiffuseCosine, coatNdotV, dot(coatV, coatL), material.CoatRoughness, material.CoatColor) * BRDF::Diffuse_Lambert() * (1.0f - coatAlbedo);
 				lightingOutput.specular += coatFr * context.coatLightColor * coatNdotL * material.CoatStrength;
 			}
 
@@ -463,7 +656,12 @@ namespace PBR
 		else
 #endif
 		{
-			lobeWeights.diffuse = material.BaseColor;
+			float3 diffuseMaterialColor = material.BaseColor;
+#if defined(TRUE_PBR)
+			[branch] if (SharedData::truePBRSettings.OpenPBRMetalnessMixing != 0)
+				diffuseMaterialColor = material.UnweightedBaseColor;
+#endif
+			lobeWeights.diffuse = DiffuseLobeWeight(NdotV, GetDiffuseRoughness(material), diffuseMaterialColor);
 
 #if defined(TRUE_PBR) && !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
 #	if !defined(TREE_ANIM)
@@ -473,20 +671,36 @@ namespace PBR
 			}
 #	endif
 #endif
-#if defined(TREE_ANIM)
-			lobeWeights.specular = saturate(SpecularDirectionalAlbedo(material.F0, material.Roughness, NdotV));
-#else
-			lobeWeights.specular = SpecularDirectionalAlbedo(material.F0, material.Roughness, NdotV);
-#endif
+			float specularNdotV = GetDirectSpecularNdotV(dot(N, V));
+			float3 specularEnergyCompensation = BRDF::GGXEnergyCompensation(material.Roughness, specularNdotV, material.F0);
+			lobeWeights.specular = saturate(SpecularDirectionalAlbedo(material.F0, material.Roughness, specularNdotV) * specularEnergyCompensation);
 
 			// Energy conservation: diffuse receives only what specular does not reflect
-			lobeWeights.diffuse *= 1 - lobeWeights.specular;
+			float3 diffuseThroughput = 1.0f - lobeWeights.specular;
+#if defined(TRUE_PBR)
+			[branch] if (UseOpenPBRBase())
+			{
+				OpenPBR::BaseLobes lobes = material.BaseSpecular;
+				// Reuse the direct LUT result when the ambient normal and view give the same cosine.
+				[branch] if (lobes.NdotV != specularNdotV)
+					lobes = CreateBaseSpecularLobes(material, specularNdotV);
+				lobeWeights.specular = lobes.specularAlbedo;
+				diffuseThroughput = lobes.diffuseThroughput;
+			}
+			[branch] if (SharedData::truePBRSettings.OpenPBRMetalnessMixing != 0)
+				lobeWeights.diffuse *= 1.0f - material.Metallic;
+#endif
+			lobeWeights.diffuse *= diffuseThroughput;
 
 #if defined(TRUE_PBR) && !defined(LANDSCAPE) && !defined(LODLANDSCAPE)
 			[branch] if ((PBRFlags & Flags::TwoLayer) != 0)
 			{
 				float2 coatSpecularBRDF = BRDF::EnvBRDF(material.CoatRoughness, NdotV);
-				float3 coatSpecularLobeSpecular = material.CoatF0 * coatSpecularBRDF.x + coatSpecularBRDF.y;
+				float3 coatSpecularLobeSpecular = saturate(material.CoatF0 * coatSpecularBRDF.x + coatSpecularBRDF.y);
+				[branch] if (SharedData::truePBRSettings.OpenPBRSpecular != 0)
+				{
+					coatSpecularLobeSpecular = OpenPBR::DielectricEnergy(material.CoatF0, material.CoatRoughness, NdotV).albedo;
+				}
 
 				float3 layerAttenuation = 1 - coatSpecularLobeSpecular * material.CoatStrength;
 				lobeWeights.diffuse *= layerAttenuation;
@@ -494,7 +708,7 @@ namespace PBR
 
 				[branch] if ((PBRFlags & Flags::ColoredCoat) != 0)
 				{
-					float3 coatDiffuseLobeWeight = material.CoatColor * (1 - coatSpecularLobeSpecular);
+					float3 coatDiffuseLobeWeight = DiffuseLobeWeight(NdotV, material.CoatRoughness, material.CoatColor) * (1 - coatSpecularLobeSpecular);
 					lobeWeights.diffuse += coatDiffuseLobeWeight * material.CoatStrength;
 				}
 				lobeWeights.specular += coatSpecularLobeSpecular * material.CoatStrength;

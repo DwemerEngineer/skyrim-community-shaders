@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Feature.h"
+#include <array>
 
 class BSLightingShaderMaterialPBR;
 
@@ -63,8 +64,12 @@ public:
 	virtual void DrawDebugSection() override;
 	/** @brief Loads PBR texture set and material object configurations from disk. */
 	virtual void SetupResources() override;
-	/** @brief Per-frame prepass that initializes the glint noise texture and binds it to the pipeline. */
+	/** @brief Loads the OpenPBR BRDF lookup table, falling back to analytic fits when it is missing. */
+	virtual void PostSetupResources() override;
+	/** @brief Per-frame prepass that binds the glint noise and BRDF textures. */
 	virtual void Prepass() override;
+	/** @brief Binds the OpenPBR BRDF lookup table for reflection and main passes. */
+	virtual void ReflectionsPrepass() override;
 	/** @brief Installs all Detours hooks for PBR material, shader, and decal interception. */
 	virtual void PostPostLoad() override;
 	/** @brief Looks up the default PBR land texture set by editor ID after data files are loaded. */
@@ -88,10 +93,28 @@ public:
 		float VertexAOStrength = 1.0f;
 		uint EnableMicroShadows = 1;
 		float MicroShadowStrength = 1.0f;
-		uint pad;
+		uint UseOrenIbarFast = 1;
+		uint EnableSpecular = 0;
+		uint PreserveDiffuseColor = 1;
+		uint OpenPBRMetalnessMixing = 0;
+		uint OpenPBRSpecular = 0;
+		uint OpenPBRMetalBRDF = 0;
+		uint OverrideSpecularInputs = 0;
+		float BaseWeight = 1.0f;
+		float BaseMetalness = -1.0f;
+		std::array<float, 3> BaseColor = { 1.0f, 1.0f, 1.0f };
+		float SpecularWeight = 1.0f;
+		std::array<float, 3> SpecularColor = { 1.0f, 1.0f, 1.0f };
+		float SpecularRoughness = -1.0f;
+		float SpecularIOR = -1.0f;
+		float SpecularAnisotropy = -1.0f;
+		uint pad[2] = {};
 	};
 	STATIC_ASSERT_ALIGNAS_16(Settings);
-	static_assert(sizeof(Settings) == 16);
+	static_assert(sizeof(Settings) == 96);
+	static_assert(offsetof(Settings, BaseColor) == 48);
+	static_assert(offsetof(Settings, SpecularColor) == 64);
+	static_assert(offsetof(Settings, SpecularIOR) == 80);
 
 	Settings settings;
 
@@ -166,10 +189,12 @@ public:
 	/** @brief Creates and populates the 128x128 glint noise texture via a compute shader dispatch. */
 	void SetupGlintsTexture();
 	eastl::unique_ptr<Texture2D> glintsNoiseTexture = nullptr;
+	winrt::com_ptr<ID3D11ShaderResourceView> brdfLut;
 
 	struct PBRTextureSetData
 	{
 		float roughnessScale = 1.f;
+		float baseDiffuseRoughness = -1.f;
 		float displacementScale = 1.f;
 		float specularLevel = 0.04f;
 
@@ -191,7 +216,10 @@ public:
 		RE::NiColor fuzzColor;
 		float fuzzWeight = 0.f;
 		float fuzzRoughness = -1.f;
-		bool fuzzRoughnessTexture = false;
+		bool fuzzRoughnessTex = false;
+		bool specRoughnessTex = false;
+		bool specAnisoTex = false;
+		bool specAnisoAngleTex = false;
 
 		GlintParameters glintParameters;
 	};

@@ -61,6 +61,7 @@ struct IndirectLobeWeights
 
 #if defined(TRUE_PBR)
 #	include "Common/PBRMath.hlsli"
+#	include "Common/OpenPBR.hlsli"
 #	if defined(GLINT)
 #		include "Common/Glints/Glints2023.hlsli"
 #	else
@@ -99,7 +100,15 @@ struct MaterialProperties
 #	endif
 #else
 	float Roughness;
+	float DiffuseRoughness;
 	float Metallic;
+	float SpecularAnisotropy;
+	float2 AnisotropyRotation;  // Cosine and sine of the rotation about the shading normal.
+	float DielectricF0;
+	float3 MetalF0;
+	float3 UnweightedBaseColor;
+	OpenPBR::BaseLobes BaseSpecular;
+	OpenPBR::LobeEnergy LayerSpecular;
 	float AO;
 	float3 F0;
 	float3 SubsurfaceColor;
